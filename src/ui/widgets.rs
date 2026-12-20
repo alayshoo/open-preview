@@ -789,9 +789,11 @@ mod tests {
         let mut out = Vec::new();
         for (n, events) in events.into_iter().enumerate() {
             let input = egui::RawInput { events, time: Some(n as f64 * 0.05), ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 out.push(volume_slider(ui, rect, Id::unique("v"), value, 130.0, Icon::Muted));
             });
+            // No renderer here to take the font atlas.
+            output.textures_delta.clear();
         }
         out
     }
