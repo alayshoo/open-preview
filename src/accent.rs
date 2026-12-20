@@ -39,6 +39,8 @@ pub struct Sample {
 /// `SAMPLE_W`×`SAMPLE_H` (two levels), so every pixel of the sample stands for
 /// a patch of the picture rather than a single point of it.
 const SHRINK_LEVELS: i32 = 2;
+/// How long a read back may take before it's given up on.
+const STALE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// GL objects for shrinking a frame and reading it back without stalling:
 /// the read goes into a pixel buffer, and is picked up a frame or two later
@@ -50,7 +52,7 @@ pub struct Sampler {
     /// The level `SHRINK_LEVELS` of `texture`, to read from.
     small: glow::Framebuffer,
     pbo: glow::Buffer,
-    in_flight: Option<(GlFence, bool)>,
+    in_flight: Option<(GlFence, bool, std::time::Instant)>,
 }
 
 /// A GL sync object. It's a raw pointer, but only ever used on the GL thread,
@@ -62,6 +64,12 @@ unsafe impl Send for GlFence {}
 
 impl Sampler {
     pub unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
+        // Fences, mapped buffers and blits: GL 3.2, or GLES 3.0. Older
+        // contexts don't have the functions, and glow would panic on them.
+        let v = gl.version();
+        if (v.major, v.minor) < if v.is_embedded { (3, 0) } else { (3, 2) } {
+            return Err(format!("needs OpenGL 3.2 or OpenGL ES 3.0, have {}.{}", v.major, v.minor));
+        }
         unsafe {
             let texture = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -99,9 +107,11 @@ impl Sampler {
         }
     }
 
-    /// A read is under way.
+    /// A read is under way. One that hasn't come back in a couple of seconds
+    /// (the window minimised, so nothing polls; a lost device) no longer
+    /// counts, and the next `start` drops it.
     pub fn busy(&self) -> bool {
-        self.in_flight.is_some()
+        self.in_flight.is_some_and(|(_, _, at)| at.elapsed() < STALE)
     }
 
     /// Starts shrinking what `source` (0: the window) holds, `w`×`h`; `poll`
@@ -112,6 +122,9 @@ impl Sampler {
             return;
         }
         unsafe {
+            if let Some((GlFence(fence), _, _)) = self.in_flight.take() {
+                gl.delete_sync(fence);
+            }
             let source = std::num::NonZeroU32::new(source).map(glow::NativeFramebuffer);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, source);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.big));
@@ -132,21 +145,24 @@ impl Sampler {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             if let Ok(fence) = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
                 gl.flush();
-                self.in_flight = Some((GlFence(fence), pq));
+                self.in_flight = Some((GlFence(fence), pq, std::time::Instant::now()));
             }
         }
     }
 
     /// The shrunk frame, once the GPU has it ready.
     pub unsafe fn poll(&mut self, gl: &glow::Context) -> Option<Sample> {
-        let (GlFence(fence), pq) = self.in_flight?;
+        let (GlFence(fence), pq, _) = self.in_flight?;
         unsafe {
             let state = gl.client_wait_sync(fence, 0, 0);
-            if state != glow::ALREADY_SIGNALED && state != glow::CONDITION_SATISFIED {
+            if state == glow::TIMEOUT_EXPIRED {
                 return None;
             }
             gl.delete_sync(fence);
             self.in_flight = None;
+            if state == glow::WAIT_FAILED {
+                return None;
+            }
             let len = (SAMPLE_W * SAMPLE_H * 4) as usize;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.pbo));
             let ptr = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, len as i32, glow::MAP_READ_BIT);
@@ -161,7 +177,7 @@ impl Sampler {
 
     pub fn destroy(self, gl: &glow::Context) {
         unsafe {
-            if let Some((GlFence(fence), _)) = self.in_flight {
+            if let Some((GlFence(fence), _, _)) = self.in_flight {
                 gl.delete_sync(fence);
             }
             gl.delete_framebuffer(self.big);

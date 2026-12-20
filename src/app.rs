@@ -136,6 +136,8 @@ pub struct OpenPreviewApp {
     /// The colour taken from the picture.
     accent: Accent,
     was_loading: bool,
+    /// When the current file finished loading.
+    loaded_at: f64,
     /// Always on top. The window is already the picture-in-picture; pinning
     /// keeps it above other apps when it loses focus.
     pinned: bool,
@@ -195,6 +197,7 @@ impl OpenPreviewApp {
             flash: None,
             accent: Accent::default(),
             was_loading: false,
+            loaded_at: f64::NEG_INFINITY,
             pinned: false,
             show_help: false,
             sub_pos: 100.0,
@@ -630,11 +633,21 @@ impl OpenPreviewApp {
     fn update_colour(&mut self, ctx: &egui::Context, now: f64) {
         let loading = self.player.loading;
         let new_file = loading && !self.was_loading;
+        if self.was_loading && !loading {
+            self.loaded_at = now;
+        }
         self.was_loading = loading;
-        let showing = if loading {
+        // mpv reports the picture's size only once the first frame is decoded,
+        // so a file that has just loaded counts as still loading for a moment
+        // before it's taken for one without a picture.
+        let showing = if !self.player.has_media() {
+            Showing::Nothing
+        } else if loading {
             Showing::Loading
-        } else if self.player.has_media() && self.player.has_video() {
+        } else if self.player.has_video() {
             Showing::Video
+        } else if now - self.loaded_at < 1.5 {
+            Showing::Loading
         } else {
             Showing::Nothing
         };
