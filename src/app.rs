@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex};
 use eframe::egui_glow;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align2, Area, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Id, Key, Margin, Modifiers, MouseWheelUnit,
-    Order, Pos2, Rect, ResizeDirection, ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
-    ViewportCommand, WindowLevel, pos2, vec2,
+    Align2, Area, Color32, CornerRadius, CursorIcon, Event, FontId, Id, Key, Modifiers, MouseWheelUnit, Order, Pos2,
+    Rect, ResizeDirection, ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand,
+    WindowLevel, pos2, vec2,
 };
 use egui_glow::glow::{self, HasContext};
 use serde::{Deserialize, Serialize};
 
+use crate::accent::{Accent, Sample, Sampler};
 use crate::formats::{self, is_subtitle};
 use crate::hdr;
 use crate::mpv::{Mpv, ProcAddress, RenderContext};
@@ -17,7 +18,7 @@ use crate::platform;
 use crate::player::{Player, TrackKind, format_time};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme;
-use crate::ui::widgets::{self, SeekBar, SeekEvent, WindowGlyph};
+use crate::ui::widgets::{self, ButtonKind, GroupPos, SeekBar, SeekEvent, SliderEvent, WindowGlyph};
 
 /// Seconds of pointer inactivity before the controls fade out.
 const HIDE_AFTER: f64 = 2.2;
@@ -25,15 +26,16 @@ const HIDE_AFTER: f64 = 2.2;
 pub const SUB_FONT_SIZE: f64 = 46.0;
 /// The smallest subtitles get, in points, however small the window.
 const MIN_SUB_SIZE: f64 = 24.0;
-/// Title bar window controls: Open Darkroom's 36×28 buttons, 2px apart, kept
-/// the same distance from the window's top and side edges.
-const CONTROL_W: f32 = 36.0;
-const CONTROL_H: f32 = 28.0;
-const CONTROL_GAP: f32 = 2.0;
+/// Title bar window controls: 44×32, side by side, kept the same distance
+/// from the window's top and side edges.
+const CONTROL_W: f32 = 44.0;
+const CONTROL_H: f32 = 32.0;
 const CHROME_INSET: f32 = 8.0;
 const TOP_BAR_H: f32 = CONTROL_H + 2.0 * CHROME_INSET;
 const EDGE_GRIP: f32 = 6.0;
 const SPEEDS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+/// The speeds the speed menu offers as buttons; `[` and `]` step through all of `SPEEDS`.
+const QUICK_SPEEDS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -103,6 +105,13 @@ struct Video {
     /// This frame goes out as HDR, to this screen. `None`: the window's own
     /// surface, as SDR.
     hdr_frame: Option<hdr::Display>,
+    /// Grab this frame for the UI's colour (see `accent`).
+    sample_request: bool,
+    /// The last frame grabbed, waiting to be analysed.
+    sample: Option<Sample>,
+    sampler: Option<Sampler>,
+    /// Why frames can't be grabbed; they aren't tried again.
+    sampler_error: Option<String>,
 }
 
 pub struct OpenPreviewApp {
@@ -120,7 +129,13 @@ pub struct OpenPreviewApp {
     scrubbing: Option<f64>,
     last_scrub_sent: f64,
     toast: Option<(String, f64)>,
+    /// When the volume last changed: its readout shows a while.
+    volume_osd: Option<f64>,
+    /// When play/pause was last toggled, and to what.
     flash: Option<(Icon, f64)>,
+    /// The colour taken from the picture.
+    accent: Accent,
+    was_loading: bool,
     /// Always on top. The window is already the picture-in-picture; pinning
     /// keeps it above other apps when it loses focus.
     pinned: bool,
@@ -176,7 +191,10 @@ impl OpenPreviewApp {
             scrubbing: None,
             last_scrub_sent: 0.0,
             toast: None,
+            volume_osd: None,
             flash: None,
+            accent: Accent::default(),
+            was_loading: false,
             pinned: false,
             show_help: false,
             sub_pos: 100.0,
@@ -284,14 +302,14 @@ impl OpenPreviewApp {
         self.player.set_volume(v);
         self.settings.volume = v;
         self.settings.muted = false;
-        self.toast(ctx, format!("Volume {v:.0}%"));
+        self.volume_osd = Some(ctx.input(|i| i.time));
     }
 
     fn toggle_mute(&mut self, ctx: &egui::Context) {
         let m = !self.player.muted;
         self.player.set_muted(m);
         self.settings.muted = m;
-        self.toast(ctx, if m { "Muted" } else { "Unmuted" });
+        self.volume_osd = Some(ctx.input(|i| i.time));
     }
 
     fn set_speed(&mut self, ctx: &egui::Context, s: f64) {
@@ -439,7 +457,8 @@ impl OpenPreviewApp {
         let mpv = self.player.mpv.clone();
         let ctx = ui.ctx().clone();
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
-            let mut v = video.lock().unwrap();
+            let mut guard = video.lock().unwrap();
+            let v = &mut *guard;
             if v.ctx.is_none() && v.error.is_none() {
                 // Created lazily here, where the GL context is guaranteed current.
                 let result = match &get_proc {
@@ -482,6 +501,24 @@ impl OpenPreviewApp {
                         rc.render(target, w as i32, h as i32, true, format);
                     }
                     None => rc.render(fbo, w as i32, h as i32, fbo == 0, 0),
+                }
+                if std::mem::take(&mut v.sample_request) && v.sampler_error.is_none() {
+                    if v.sampler.is_none() {
+                        match unsafe { Sampler::new(gl) } {
+                            Ok(s) => v.sampler = Some(s),
+                            Err(e) => {
+                                eprintln!("Can't sample frames for colour: {e}");
+                                v.sampler_error = Some(e);
+                            }
+                        }
+                    }
+                    let source = match v.hdr.as_ref().filter(|_| v.hdr_frame.is_some()) {
+                        Some(out) => (out.video_target().0 as u32, true),
+                        None => (fbo as u32, false),
+                    };
+                    if let Some(s) = &v.sampler {
+                        v.sample = Some(unsafe { s.grab(gl, source.0, w as i32, h as i32, source.1) });
+                    }
                 }
                 // mpv leaves its own GL state behind; put back what egui relies on.
                 unsafe {
@@ -582,116 +619,208 @@ impl OpenPreviewApp {
         ctx.layer_painter(egui::LayerId::debug()).add(egui::PaintCallback { rect, callback: Arc::new(callback) });
     }
 
-    fn paint_empty_state(&self, ui: &Ui, screen: Rect, hovered: bool) {
-        let p = ui.painter();
-        p.rect_filled(screen, 0.0, theme::BG1);
-
-        let small = screen.height() < 260.0;
-        let c = screen.center() - vec2(0.0, if small { 10.0 } else { 24.0 });
-        let tile = Rect::from_center_size(c, Vec2::splat(if small { 52.0 } else { 72.0 }));
-        let lift = ui.ctx().animate_bool_with_time(Id::unique("empty-hover"), hovered, 0.15);
-        p.add(Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(140) }.as_shape(tile, CornerRadius::same(14)));
-        p.rect_filled(tile, 14.0, theme::BG2);
-        p.rect_stroke(tile, 14.0, Stroke::new(1.0, theme::BG5), StrokeKind::Inside);
-        let icon_color = if lift > 0.5 { theme::COLOR1 } else { theme::COLOR2 };
-        icons::paint(p, Icon::Play, tile.shrink(tile.width() * 0.3).translate(vec2(1.5, 0.0)), icon_color);
-
-        let y = tile.bottom() + if small { 20.0 } else { 28.0 };
-        p.text(pos2(c.x, y), Align2::CENTER_CENTER, "Drop a video to start", FontId::proportional(if small { 13.0 } else { 15.0 }), theme::COLOR2);
-        p.text(pos2(c.x, y + 22.0), Align2::CENTER_CENTER, "or click anywhere to browse  ·  Ctrl+O", FontId::proportional(12.0), theme::COLOR3);
-        let mut next_y = y + 46.0;
-        if let Some(err) = &self.player.last_error {
-            p.text(pos2(c.x, next_y), Align2::CENTER_CENTER, format!("Couldn't play that file: {err}"), FontId::proportional(12.0), theme::COLOR2);
-            next_y += 24.0;
+    /// Samples the picture now and then, and moves the palette towards
+    /// what it finds; see `accent`.
+    fn update_colour(&mut self, ctx: &egui::Context, now: f64) {
+        let loading = self.player.loading;
+        if loading && !self.was_loading {
+            self.accent.new_file();
         }
-        if self.is_default_player == Some(false) && !small {
-            let galley = p.layout_no_wrap("Make Open Preview your default video player".into(), FontId::proportional(12.0), theme::COLOR3);
-            let rect = Rect::from_center_size(pos2(c.x, next_y + 8.0), galley.size());
-            let resp = ui.interact(rect.expand(4.0), Id::unique("make-default"), Sense::click());
-            let color = if resp.hovered() { theme::COLOR1 } else { theme::COLOR3 };
-            p.galley(rect.min, galley, color);
-            if resp.hovered() {
-                p.hline(rect.x_range(), rect.bottom() + 1.0, Stroke::new(1.0, color));
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        self.was_loading = loading;
+        let showing = self.player.has_media() && self.player.has_video() && !loading;
+        let sample = {
+            let mut v = self.video.lock().unwrap();
+            if self.accent.want_sample(now, showing, self.player.time_pos) {
+                v.sample_request = true;
+                ctx.request_repaint();
             }
-            if resp.clicked() {
-                platform::open_default_apps_settings();
+            v.sample.take()
+        };
+        if let Some(s) = sample {
+            self.accent.analyse(s);
+        }
+        let (palette, changing) = self.accent.palette(now);
+        theme::set(ctx, palette);
+        if changing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    /// The empty window: the play shape on a soft glow, what to do, the ways
+    /// in, and (until it is) the offer to become the default player.
+    fn paint_empty_state(&mut self, ui: &mut Ui, screen: Rect, hovered: bool) {
+        let c = theme::pal();
+        let p = ui.painter().clone();
+        p.rect_filled(screen, 0.0, c.surface);
+
+        let small = screen.height() < 330.0 || screen.width() < 440.0;
+        let r = if small { 32.0 } else { 76.0 };
+        let (head, sub) = if small { (17.0, 13.0) } else { (32.0, 15.0) };
+        let block = 2.0 * r + if small { 16.0 + head * 1.3 + 4.0 + sub } else { 28.0 + head * 1.25 + 8.0 + sub + 28.0 + 48.0 };
+        let center = pos2(screen.center().x, screen.center().y - block / 2.0 + r - if small { 0.0 } else { 16.0 });
+        widgets::radial_glow(&p, center + vec2(0.0, r), vec2(screen.width() * 0.5, screen.height() * 0.55), c.primary_container.gamma_multiply(0.38));
+
+        // On hover the shape turns a little, as the expressive shapes do.
+        let lift = ui.ctx().animate_bool_with_time(Id::unique("empty-hover"), hovered, 0.35);
+        widgets::polar_shape(&p, center, c.primary_container, widgets::scallop(r * (1.0 + 0.03 * lift), 12.0, 0.055, lift * 0.26));
+        icons::paint(&p, Icon::Play, Rect::from_center_size(center + vec2(r * 0.05, 0.0), Vec2::splat(r * 0.95)), c.on_primary_container);
+
+        let mut y = center.y + r + if small { 16.0 } else { 28.0 };
+        p.text(pos2(center.x, y), Align2::CENTER_TOP, "Drop a video to start", FontId::new(head, theme::semibold()), c.on_surface);
+        y += head * if small { 1.3 } else { 1.25 } + if small { 4.0 } else { 8.0 };
+        let hint = if small { "or click to browse" } else { "or click anywhere to browse" };
+        p.text(pos2(center.x, y), Align2::CENTER_TOP, hint, FontId::proportional(sub), c.on_surface_variant);
+        y += sub * 1.3;
+
+        if !small {
+            y += 24.0;
+            let open = widgets::button_size(&p, ButtonKind::Filled, Some(Icon::Folder), "Open file", "Ctrl+O");
+            let keys = widgets::button_size(&p, ButtonKind::Tonal, Some(Icon::Keyboard), "Shortcuts", "");
+            let mut x = center.x - (open.x + 8.0 + keys.x) / 2.0;
+            let r1 = Rect::from_min_size(pos2(x, y), open);
+            x += open.x + 8.0;
+            let r2 = Rect::from_min_size(pos2(x, y), keys);
+            if widgets::button(ui, r1, ButtonKind::Filled, Some(Icon::Folder), "Open file", "Ctrl+O", Id::unique("empty-open")).clicked() {
+                self.open_dialog();
+            }
+            if widgets::button(ui, r2, ButtonKind::Tonal, Some(Icon::Keyboard), "Shortcuts", "", Id::unique("empty-keys")).clicked() {
+                self.show_help = true;
+            }
+            y += open.y + 16.0;
+        }
+        if let Some(err) = &self.player.last_error {
+            let text = format!("Couldn't play that file: {}", ellipsize(err, 60));
+            let g = p.layout_no_wrap(text, FontId::proportional(13.0), c.on_surface_variant);
+            let w = g.size().x + 26.0;
+            let x = center.x - w / 2.0;
+            icons::paint(&p, Icon::Error, Rect::from_center_size(pos2(x + 9.0, y + 9.0), Vec2::splat(18.0)), Color32::from_rgb(0xff, 0xb4, 0xab));
+            p.galley(pos2(x + 26.0, y + 9.0 - g.size().y / 2.0), g, c.on_surface_variant);
+        }
+
+        if self.is_default_player == Some(false) && !small {
+            let text = p.layout_no_wrap("Make Open Preview your default video player".into(), FontId::proportional(14.0), c.on_surface_variant);
+            let link = widgets::button_size(&p, ButtonKind::Text, None, "Open settings", "");
+            let card_w = 16.0 + 22.0 + 12.0 + text.size().x + 8.0 + link.x + 8.0;
+            let card = Rect::from_center_size(pos2(center.x, screen.bottom() - 20.0 - 28.0), vec2(card_w, 56.0));
+            if card.width() < screen.width() - 16.0 {
+                p.rect_filled(card, 20.0, c.container);
+                icons::paint(&p, Icon::Star, Rect::from_center_size(pos2(card.left() + 16.0 + 11.0, card.center().y), Vec2::splat(22.0)), c.tertiary);
+                p.galley(pos2(card.left() + 50.0, card.center().y - text.size().y / 2.0), text, c.on_surface_variant);
+                let lr = Rect::from_min_size(pos2(card.right() - 8.0 - link.x, card.center().y - link.y / 2.0), link);
+                if widgets::button(ui, lr, ButtonKind::Text, None, "Open settings", "", Id::unique("make-default")).clicked() {
+                    platform::open_default_apps_settings();
+                }
             }
         }
     }
 
+    /// What the title bar says after the title: the picture's size and HDR.
+    fn video_label(&self) -> Option<String> {
+        let (w, h) = self.player.video_size?;
+        let size = match (w, h) {
+            (w, h) if h >= 2000 || w >= 3800 => "4K".to_string(),
+            (w, h) if h >= 1400 || w >= 2500 => "1440p".to_string(),
+            (w, h) if h >= 1000 || w >= 1900 => "1080p".to_string(),
+            (w, h) if h >= 700 || w >= 1260 => "720p".to_string(),
+            (_, h) => format!("{h}p"),
+        };
+        Some(if self.player.hdr { format!("{size} · HDR") } else { size })
+    }
+
     /// The title on the left, the window controls on the right, over a
-    /// black-to-clear gradient so the video still shows through. The empty
-    /// screen has nothing under the bar to fade, so it has no gradient.
+    /// gradient so the video still shows through. The empty screen has
+    /// nothing under the bar to fade, so it has no gradient.
     fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, screen: Rect) {
+        let c = theme::pal();
         let width = screen.width();
         let maximized = Self::is_maximized(ctx);
         let p = ui.painter().clone();
         let bar = Rect::from_min_size(screen.min, vec2(width, TOP_BAR_H));
         self.top_rect = bar;
         if self.player.has_media() {
-            widgets::vertical_gradient(&p, Rect::from_min_size(screen.min, vec2(width, 110.0)), 0.72, 0.0);
+            widgets::vertical_gradient(&p, Rect::from_min_size(screen.min, vec2(width, 120.0)), 0.78, 0.0);
         }
 
-        // Window controls, right to left: close, maximise, minimise, pin.
+        // Window controls, right to left: close, maximise, minimise, then
+        // the pin, set apart.
         let tiny = width < 360.0;
-        let mut x = bar.right() - CHROME_INSET + CONTROL_GAP;
-        let mut place = || {
-            x -= CONTROL_W + CONTROL_GAP;
-            Rect::from_min_size(pos2(x, bar.top() + CHROME_INSET), vec2(CONTROL_W, CONTROL_H))
+        let mut x = bar.right() - CHROME_INSET;
+        let mut place = |w: f32| {
+            x -= w;
+            Rect::from_min_size(pos2(x, bar.top() + CHROME_INSET), vec2(w, CONTROL_H))
         };
-        if widgets::window_control(ui, place(), WindowGlyph::Close, Id::unique("close"), "").clicked() {
+        if widgets::window_control(ui, place(CONTROL_W), WindowGlyph::Close, Id::unique("close"), "").clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if !tiny {
             let glyph = if maximized { WindowGlyph::Restore } else { WindowGlyph::Maximize };
-            if widgets::window_control(ui, place(), glyph, Id::unique("max"), "").clicked() {
+            if widgets::window_control(ui, place(CONTROL_W), glyph, Id::unique("max"), "").clicked() {
                 Self::toggle_maximized(ctx);
             }
-            if widgets::window_control(ui, place(), WindowGlyph::Minimize, Id::unique("min"), "").clicked() {
+            if widgets::window_control(ui, place(CONTROL_W), WindowGlyph::Minimize, Id::unique("min"), "").clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
         }
+        let sep = place(13.0);
+        p.rect_filled(Rect::from_center_size(sep.center(), vec2(1.0, 16.0)), 0.0, c.on_surface.gamma_multiply(0.22));
         let pin_tip = if self.pinned { "Unpin (P)" } else { "Keep on top (P)" };
-        let pin = place();
+        let pin = place(CONTROL_W);
         if widgets::window_control(ui, pin, WindowGlyph::Pin { on: self.pinned }, Id::unique("pin"), pin_tip).clicked() {
             self.toggle_pin(ctx);
         }
 
-        // Leading, in line with the timeline's 16px sides, and ellipsed short
-        // of the controls rather than running under them.
+        // Leading, in line with the seek bar's start, and ellipsed short of
+        // the controls rather than running under them.
         let left = bar.left() + 16.0;
-        let max_w = pin.left() - 12.0 - left;
+        let has_media = self.player.has_media();
+        let meta = if has_media { self.video_label() } else { None };
+        let meta_galley = meta.map(|m| p.layout_no_wrap(m, FontId::new(12.0, theme::semibold()), c.on_surface_variant));
+        let meta_w = meta_galley.as_ref().map_or(0.0, |g| g.size().x + 16.0 + 10.0);
+        let mut max_w = pin.left() - 12.0 - left;
+        let show_meta = max_w - meta_w > 120.0;
+        if show_meta {
+            max_w -= meta_w;
+        }
         if max_w > 40.0 {
-            let title = if self.player.has_media() && !self.player.title.is_empty() { self.player.title.as_str() } else { "Open Preview" };
-            // Vault's dim title sits on a solid bar; over video it needs the
-            // next step up the ramp to stay legible.
-            let color = if self.player.has_media() { theme::COLOR2 } else { theme::COLOR3 };
-            let mut job = LayoutJob::simple_singleline(title.to_string(), FontId::proportional(13.0), color);
+            let title = if has_media && !self.player.title.is_empty() { self.player.title.as_str() } else { "Open Preview" };
+            let color = if has_media { c.on_surface } else { c.on_surface_variant };
+            let mut job = LayoutJob::simple_singleline(title.to_string(), FontId::proportional(15.0), color);
             job.wrap = TextWrapping { max_width: max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             let galley = p.layout_job(job);
-            p.galley(pos2(left, pin.center().y - galley.size().y / 2.0), galley, color);
+            let cy = pin.center().y;
+            let title_right = left + galley.size().x;
+            if has_media {
+                p.galley(pos2(left, cy - galley.size().y / 2.0 + 1.0), galley.clone(), c.scrim.gamma_multiply(0.5));
+            }
+            p.galley(pos2(left, cy - galley.size().y / 2.0), galley, color);
+            if let (true, Some(g)) = (show_meta, meta_galley) {
+                let chip = Rect::from_min_size(pos2(title_right + 10.0, cy - 11.0), vec2(g.size().x + 16.0, 22.0));
+                p.rect_filled(chip, 8.0, c.container_highest.gamma_multiply(0.62));
+                p.galley(chip.center() - g.size() / 2.0, g, c.on_surface_variant);
+            }
         }
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, screen: Rect) {
+        let c = theme::pal();
         let width = screen.width();
         let p = ui.painter().clone();
-        widgets::vertical_gradient(&p, Rect::from_min_max(pos2(screen.left(), screen.bottom() - 160.0), screen.max), 0.0, 0.86);
+        widgets::vertical_gradient(&p, Rect::from_min_max(pos2(screen.left(), screen.bottom() - 190.0), screen.max), 0.0, 0.92);
 
-        // Vault's controls block: 16px sides, a 22px timeline, 4px, then the row.
-        let row_y = screen.bottom() - 30.0;
-        let seek_bottom = row_y - 18.0 - 4.0;
-        let seek_rect = Rect::from_min_max(pos2(screen.left() + 16.0, seek_bottom - 22.0), pos2(screen.right() - 16.0, seek_bottom));
-        self.bottom_rect = Rect::from_min_max(pos2(screen.left(), seek_rect.top() - 22.0), screen.max);
+        // 16px sides; the seek bar spans the window above a row of 48px
+        // buttons with no containers of their own.
+        let btn = 48.0;
+        let gap = 2.0;
+        let one = btn + gap;
+        let side = 16.0;
+        let row_y = screen.bottom() - side - btn / 2.0;
+        let seek_y = row_y - btn / 2.0 - 22.0;
+        let seek_rect = Rect::from_min_max(pos2(screen.left() + 24.0, seek_y - 16.0), pos2(screen.right() - 24.0, seek_y + 16.0));
+        self.bottom_rect = Rect::from_min_max(pos2(screen.left(), seek_rect.top() - 16.0), screen.max);
 
-        // Seek bar
         let player = &self.player;
-        let seek = SeekBar {
-            position: player.time_pos,
-            duration: player.duration,
-            chapters: &player.chapters,
-        };
+        let playing = !player.paused && !player.eof;
+        let seek = SeekBar { position: player.time_pos, duration: player.duration, chapters: &player.chapters, playing };
         if player.duration > 0.0 {
             let now = ctx.input(|i| i.time);
             match seek.show(ui, seek_rect, Id::unique("seek")) {
@@ -714,28 +843,29 @@ impl OpenPreviewApp {
         // Play, the current time and maximize always show. The rest come in
         // by priority while they fit, measured from the real widths rather
         // than fixed breakpoints, and the menus left out go under "More".
-        let btn = 36.0;
-        let gap = 2.0;
-        let one = btn + gap;
-        let font = FontId::proportional(13.5);
-        let measure = |text: String| p.layout_no_wrap(text, font.clone(), theme::TEXT).size().x;
+        let play_w = 72.0;
+        let vol_w = 140.0;
+        let bold = FontId::new(14.0, theme::semibold());
+        let regular = FontId::proportional(14.0);
+        let measure = |text: String, font: &FontId| p.layout_no_wrap(text, font.clone(), c.on_surface).size().x;
         // The longest time this file shows, in its widest digit, so the row
         // doesn't reshuffle as the clock ticks.
-        let widest = ('0'..='9').max_by(|a, b| measure(a.to_string()).total_cmp(&measure(b.to_string()))).unwrap_or('0');
+        let widest = ('0'..='9').max_by(|a, b| measure(a.to_string(), &bold).total_cmp(&measure(b.to_string(), &bold))).unwrap_or('0');
         let longest = format_time(self.player.duration.max(self.player.time_pos)).replace(|c: char| c.is_ascii_digit(), &widest.to_string());
         let sign = if self.settings.show_remaining { "-" } else { "" };
-        let room = width - (10.0 + 40.0 + gap) - (8.0 + measure(format!("{sign}{longest}")) + 8.0) - (btn + 10.0);
-        // In order of priority.
-        let mut wanted = vec![(Slot::Mute, one), (Slot::Subs, one), (Slot::Speed, 52.0 + gap)];
+        let room = width - 2.0 * side - (play_w + gap) - (12.0 + measure(format!("{sign}{longest}"), &bold) + 8.0) - btn;
+        // In order of priority. The volume slider, when it fits, takes the
+        // mute button's place: its icon mutes.
+        let mut wanted = vec![(Slot::Mute, one), (Slot::Subs, one), (Slot::Speed, 64.0 + gap)];
         if self.player.tracks_of(TrackKind::Audio).count() > 0 {
             wanted.push((Slot::Audio, one));
         }
         if self.player.playlist_count > 1 {
             wanted.push((Slot::Playlist, 2.0 * one));
         }
-        wanted.extend([(Slot::Volume, 84.0 + gap), (Slot::Skip, 2.0 * one)]);
+        wanted.extend([(Slot::Volume, vol_w + 8.0 - one), (Slot::Skip, 2.0 * one)]);
         if self.player.duration > 0.0 {
-            wanted.push((Slot::Duration, measure(format!("  /  {longest}"))));
+            wanted.push((Slot::Duration, measure(format!(" / {longest}"), &regular) + 4.0));
         }
         wanted.push((Slot::Help, one));
         // Greedy, so a narrow item still comes in after a wide one didn't fit.
@@ -765,13 +895,16 @@ impl OpenPreviewApp {
         }
         let show = |slot: Slot| shown.contains(&slot);
 
-        let mut x = screen.left() + 10.0;
+        let mut x = screen.left() + side;
         let mut next = |w: f32| {
             let r = Rect::from_min_size(pos2(x, row_y - btn / 2.0), vec2(w, btn));
             x += w + gap;
             r
         };
 
+        if show(Slot::Playlist) && widgets::icon_button(ui, next(btn), Icon::Prev, Id::unique("prev"), "Previous (PgUp)").clicked() {
+            self.player.mpv.cmd(&["playlist-prev"]);
+        }
         let play_icon = if self.player.eof {
             Icon::Replay
         } else if self.player.paused {
@@ -779,9 +912,12 @@ impl OpenPreviewApp {
         } else {
             Icon::Pause
         };
-        let r = next(40.0).expand(2.0);
-        if widgets::icon_button(ui, r, play_icon, Id::unique("play"), "").clicked() {
+        let round = ctx.animate_bool_with_time(Id::unique("play-round"), self.player.paused || self.player.eof, 0.25);
+        if widgets::play_button(ui, next(play_w), play_icon, Id::unique("play"), round).clicked() {
             self.toggle_pause(ctx);
+        }
+        if show(Slot::Playlist) && widgets::icon_button(ui, next(btn), Icon::Next, Id::unique("next"), "Next (PgDn)").clicked() {
+            self.player.mpv.cmd(&["playlist-next"]);
         }
         if show(Slot::Skip) {
             if widgets::icon_button(ui, next(btn), Icon::Back10, Id::unique("back10"), "Back 10s (J)").clicked() {
@@ -789,33 +925,6 @@ impl OpenPreviewApp {
             }
             if widgets::icon_button(ui, next(btn), Icon::Forward10, Id::unique("fwd10"), "Forward 10s (L)").clicked() {
                 self.player.seek_relative(10.0);
-            }
-        }
-        if show(Slot::Playlist) {
-            if widgets::icon_button(ui, next(btn), Icon::Prev, Id::unique("prev"), "Previous (PgUp)").clicked() {
-                self.player.mpv.cmd(&["playlist-prev"]);
-            }
-            if widgets::icon_button(ui, next(btn), Icon::Next, Id::unique("next"), "Next (PgDn)").clicked() {
-                self.player.mpv.cmd(&["playlist-next"]);
-            }
-        }
-        if show(Slot::Mute) {
-            let vol_icon = match (self.player.muted, self.player.volume) {
-                (true, _) => Icon::Muted,
-                (_, v) if v <= 0.0 => Icon::Muted,
-                (_, v) if v < 50.0 => Icon::Volume(1),
-                _ => Icon::Volume(2),
-            };
-            if widgets::icon_button(ui, next(btn), vol_icon, Id::unique("mute"), "Mute (M)").clicked() {
-                self.toggle_mute(ctx);
-            }
-        }
-        if show(Slot::Volume) {
-            let shown = if self.player.muted { 0.0 } else { self.player.volume };
-            if let Some(v) = widgets::slider(ui, next(84.0), Id::unique("volume"), shown, 100.0_f64.max(shown)) {
-                self.player.set_volume(v);
-                self.settings.volume = v;
-                self.settings.muted = false;
             }
         }
 
@@ -826,11 +935,16 @@ impl OpenPreviewApp {
         } else {
             format_time(pos)
         };
-        let start = pos2(x + 8.0, row_y);
-        let r1 = p.text(start, Align2::LEFT_CENTER, &cur, font.clone(), theme::TEXT);
+        let shadow = c.scrim.gamma_multiply(0.45);
+        let start = pos2(x + 10.0, row_y);
+        p.text(start + vec2(0.0, 1.0), Align2::LEFT_CENTER, &cur, bold.clone(), shadow);
+        let r1 = p.text(start, Align2::LEFT_CENTER, &cur, bold, c.on_surface);
         let mut time_rect = r1;
         if show(Slot::Duration) {
-            let r2 = p.text(pos2(r1.right(), row_y), Align2::LEFT_CENTER, format!("  /  {}", format_time(self.player.duration)), font, theme::TEXT_DIM);
+            let dur = format!(" / {}", format_time(self.player.duration));
+            let at = pos2(r1.right(), row_y);
+            p.text(at + vec2(0.0, 1.0), Align2::LEFT_CENTER, &dur, regular.clone(), shadow);
+            let r2 = p.text(at, Align2::LEFT_CENTER, dur, regular, c.on_surface_variant);
             time_rect = time_rect.union(r2);
         }
         let time_resp = ui.interact(time_rect.expand(4.0), Id::unique("time"), Sense::click());
@@ -839,7 +953,7 @@ impl OpenPreviewApp {
         }
 
         // Right cluster, laid out right-to-left.
-        let mut rx = screen.right() - 10.0;
+        let mut rx = screen.right() - side;
         let mut prev = |w: f32| {
             rx -= w;
             let r = Rect::from_min_size(pos2(rx, row_y - btn / 2.0), vec2(w, btn));
@@ -851,13 +965,8 @@ impl OpenPreviewApp {
         if widgets::icon_button(ui, prev(btn), max_icon, Id::unique("maximize"), max_tip).clicked() {
             Self::toggle_maximized(ctx);
         }
-        // The open-menu ring follows what the button draws: a circle around
-        // an icon, a pill around the speed label.
-        let ring = |ui: &Ui, shape: Rect| {
-            let ring = shape.shrink(1.0);
-            ui.painter().rect_stroke(ring, ring.height() / 2.0, Stroke::new(1.0, theme::COLOR4), StrokeKind::Inside);
-        };
-        let menu_btn = |ui: &Ui, r: Rect, shape: Rect, menu: Menu, resp: egui::Response, current: &mut Option<(Menu, Rect)>| {
+        let open_menu = self.menu.map(|(m, _)| m);
+        let menu_btn = |r: Rect, menu: Menu, resp: egui::Response, current: &mut Option<(Menu, Rect)>| {
             if resp.clicked() {
                 *current = match current {
                     Some((m, _)) if *m == menu => None,
@@ -868,15 +977,14 @@ impl OpenPreviewApp {
                 && *m == menu
             {
                 *anchor = r;
-                ring(ui, shape);
             }
         };
         if !self.more.is_empty() {
             let r = prev(btn);
-            let resp = widgets::icon_button(ui, r, Icon::More, Id::unique("more"), "More");
             // Owns its own menu and those of the buttons it stands in for, so
             // one opened from it stays anchored here.
             let owned = |m: Menu| m == Menu::More || Slot::of(m).is_some_and(|slot| self.more.contains(&slot));
+            let resp = widgets::icon_button_ex(ui, r, Icon::More, Id::unique("more"), "More", false, open_menu.is_some_and(owned));
             if resp.clicked() {
                 self.menu = match self.menu {
                     Some((m, _)) if owned(m) => None,
@@ -887,38 +995,59 @@ impl OpenPreviewApp {
                 && owned(*m)
             {
                 *anchor = r;
-                ring(ui, r);
             }
         }
         if show(Slot::Help) && widgets::icon_button(ui, prev(btn), Icon::Keyboard, Id::unique("help"), "Shortcuts (F1)").clicked() {
             self.show_help = !self.show_help;
         }
-        if show(Slot::Subs) {
-            let r = prev(btn);
-            let resp = widgets::icon_button(ui, r, Icon::Subtitles, Id::unique("subs"), "Subtitles (S)");
-            menu_btn(ui, r, r, Menu::Subtitles, resp, &mut self.menu);
+        if show(Slot::Speed) {
+            let r = prev(64.0);
+            let resp = widgets::text_button(ui, r, &speed_label(self.player.speed), Id::unique("speed"), open_menu == Some(Menu::Speed));
+            menu_btn(r, Menu::Speed, resp, &mut self.menu);
         }
         if show(Slot::Audio) {
             let r = prev(btn);
-            let resp = widgets::icon_button(ui, r, Icon::Audio, Id::unique("audio"), "Audio track (A)");
-            menu_btn(ui, r, r, Menu::Audio, resp, &mut self.menu);
+            let resp = widgets::icon_button_ex(ui, r, Icon::Audio, Id::unique("audio"), "Audio track (A)", false, open_menu == Some(Menu::Audio));
+            menu_btn(r, Menu::Audio, resp, &mut self.menu);
         }
-        if show(Slot::Speed) {
-            let r = prev(52.0);
-            let pill = r.shrink2(vec2(2.0, 4.0));
-            let resp = widgets::text_button(ui, pill, &speed_label(self.player.speed), Id::unique("speed"));
-            menu_btn(ui, r, pill, Menu::Speed, resp, &mut self.menu);
+        if show(Slot::Subs) {
+            let r = prev(btn);
+            let on = self.player.tracks_of(TrackKind::Sub).any(|t| t.selected);
+            let resp = widgets::icon_button_ex(ui, r, Icon::Subtitles, Id::unique("subs"), "Subtitles (S)", on, open_menu == Some(Menu::Subtitles));
+            menu_btn(r, Menu::Subtitles, resp, &mut self.menu);
+        }
+        let vol_icon = widgets::volume_icon(self.player.volume, self.player.muted);
+        if show(Slot::Volume) {
+            let r = prev(vol_w).translate(vec2(-6.0, 0.0));
+            let shown = if self.player.muted { 0.0 } else { self.player.volume };
+            match widgets::volume_slider(ui, r, Id::unique("volume"), shown, 100.0_f64.max(shown), vol_icon) {
+                SliderEvent::Value(v) => {
+                    self.player.set_volume(v);
+                    self.settings.volume = v;
+                    self.settings.muted = false;
+                    if self.player.muted {
+                        self.player.set_muted(false);
+                    }
+                }
+                SliderEvent::IconClicked => self.toggle_mute(ctx),
+                SliderEvent::None => {}
+            }
+        } else if show(Slot::Mute) && widgets::icon_button(ui, prev(btn), vol_icon, Id::unique("mute"), "Mute (M)").clicked() {
+            self.toggle_mute(ctx);
         }
     }
 
     fn show_menu(&mut self, ctx: &egui::Context, screen: Rect) {
         let Some((menu, anchor)) = self.menu else { return };
-        let pos = pos2((anchor.right() + 40.0).min(screen.right() - 8.0), anchor.top() - 10.0);
-        let max_h = (anchor.top() - screen.top() - 20.0).max(80.0);
+        // Above the seek bar, its right edge a little past the button's.
+        let bottom = anchor.top() - 44.0;
+        let pos = pos2((anchor.right() + 40.0).min(screen.right() - 8.0), bottom);
+        let max_h = (bottom - screen.top() - 16.0).max(80.0);
         let mut close = false;
         let mut want_sub_file = false;
         let mut open: Option<Menu> = None;
         let mut toggle_help = false;
+        let last_size = self.menu_size;
 
         // One area per menu: a bottom-anchored area is placed using the size it
         // had last frame, so sharing one between menus of different heights
@@ -930,97 +1059,109 @@ impl OpenPreviewApp {
             .constrain_to(screen.shrink(6.0))
             .fade_in(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(theme::PANEL)
-                    .corner_radius(10.0)
-                    .stroke(Stroke::new(1.0, theme::BG5))
-                    .shadow(Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(140) })
-                    .inner_margin(Margin::same(4))
-                    .show(ui, |ui| {
-                        // Narrower in a narrow window, which can be smaller than the menu.
-                        ui.set_width(250.0_f32.min(screen.width() - 24.0));
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                            let player = &mut self.player;
-                            match menu {
-                                Menu::Subtitles => {
-                                    widgets::menu_header(ui, "Subtitles");
-                                    let any = player.tracks_of(TrackKind::Sub).any(|t| t.selected);
-                                    if widgets::menu_row(ui, "Off", "", !any).clicked() {
-                                        player.select_track(TrackKind::Sub, None);
-                                    }
-                                    let subs: Vec<_> = player.tracks_of(TrackKind::Sub).cloned().collect();
-                                    for t in subs {
-                                        if widgets::menu_row(ui, &t.label, &t.detail, t.selected).clicked() {
-                                            player.select_track(TrackKind::Sub, Some(t.id));
-                                        }
-                                    }
-                                    widgets::menu_separator(ui);
-                                    let scale = format!("{:.0}%", self.settings.sub_scale * 100.0);
-                                    let d = widgets::menu_stepper(ui, "Size", &scale);
-                                    if d != 0 {
-                                        let s = ((self.settings.sub_scale + d as f64 * 0.1) * 10.0).round() / 10.0;
-                                        self.settings.sub_scale = s.clamp(0.3, 3.0);
-                                    }
-                                    let delay = format!("{:+.1}s", player.sub_delay);
-                                    let d = widgets::menu_stepper(ui, "Delay", &delay);
-                                    if d != 0 {
-                                        player.set_sub_delay(((player.sub_delay + d as f64 * 0.1) * 10.0).round() / 10.0);
-                                    }
-                                    widgets::menu_separator(ui);
-                                    if widgets::menu_row(ui, "Add subtitle file…", "", false).clicked() {
-                                        want_sub_file = true;
+                let c = theme::pal();
+                let w: f32 = if menu == Menu::Speed { 340.0 } else { 296.0 };
+                let w = w.min(screen.width() - 24.0);
+                ui.set_width(w);
+                if let Some(size) = last_size {
+                    let r = Rect::from_min_size(ui.max_rect().min, size);
+                    ui.painter().add(Shadow { offset: [0, 10], blur: 28, spread: 0, color: c.scrim.gamma_multiply(0.55) }.as_shape(r, CornerRadius::same(20)));
+                }
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let player = &mut self.player;
+                    match menu {
+                        Menu::Subtitles => {
+                            widgets::menu_group(ui, GroupPos::First, |ui| {
+                                widgets::menu_header(ui, "Subtitles");
+                                let any = player.tracks_of(TrackKind::Sub).any(|t| t.selected);
+                                if widgets::menu_row(ui, Some(Icon::SubtitlesOff), "Off", "", !any).clicked() {
+                                    player.select_track(TrackKind::Sub, None);
+                                }
+                                let subs: Vec<_> = player.tracks_of(TrackKind::Sub).cloned().collect();
+                                for t in subs {
+                                    if widgets::menu_row(ui, Some(Icon::Translate), &t.label, &t.detail, t.selected).clicked() {
+                                        player.select_track(TrackKind::Sub, Some(t.id));
                                     }
                                 }
-                                Menu::Audio => {
-                                    widgets::menu_header(ui, "Audio track");
-                                    let tracks: Vec<_> = player.tracks_of(TrackKind::Audio).cloned().collect();
-                                    for t in tracks {
-                                        if widgets::menu_row(ui, &t.label, &t.detail, t.selected).clicked() {
-                                            player.select_track(TrackKind::Audio, Some(t.id));
-                                            close = true;
-                                        }
+                            });
+                            widgets::menu_group(ui, GroupPos::Middle, |ui| {
+                                let scale = format!("{:.0}%", self.settings.sub_scale * 100.0);
+                                let d = widgets::menu_stepper(ui, Icon::TextSize, "Size", &scale);
+                                if d != 0 {
+                                    let s = ((self.settings.sub_scale + d as f64 * 0.1) * 10.0).round() / 10.0;
+                                    self.settings.sub_scale = s.clamp(0.3, 3.0);
+                                }
+                                let delay = format!("{:+.1} s", player.sub_delay);
+                                let d = widgets::menu_stepper(ui, Icon::Timer, "Delay", &delay);
+                                if d != 0 {
+                                    player.set_sub_delay(((player.sub_delay + d as f64 * 0.1) * 10.0).round() / 10.0);
+                                }
+                            });
+                            widgets::menu_group(ui, GroupPos::Last, |ui| {
+                                if widgets::menu_row(ui, Some(Icon::AddFile), "Add subtitle file…", "", false).clicked() {
+                                    want_sub_file = true;
+                                }
+                            });
+                        }
+                        Menu::Audio => {
+                            widgets::menu_group(ui, GroupPos::Only, |ui| {
+                                widgets::menu_header(ui, "Audio track");
+                                let tracks: Vec<_> = player.tracks_of(TrackKind::Audio).cloned().collect();
+                                for t in tracks {
+                                    if widgets::menu_row(ui, Some(Icon::Audio), &t.label, &t.detail, t.selected).clicked() {
+                                        player.select_track(TrackKind::Audio, Some(t.id));
+                                        close = true;
                                     }
                                 }
-                                Menu::More => {
-                                    // A row per control left out of the row,
-                                    // showing its current setting; menus open
-                                    // in place of this one.
-                                    for &slot in &self.more {
-                                        let current = |kind| {
-                                            player.tracks_of(kind).find(|t| t.selected).map_or("Off".to_string(), |t| ellipsize(&t.label, 22))
-                                        };
-                                        let (label, detail, target) = match slot {
-                                            Slot::Subs => ("Subtitles", current(TrackKind::Sub), Some(Menu::Subtitles)),
-                                            Slot::Audio => ("Audio track", current(TrackKind::Audio), Some(Menu::Audio)),
-                                            Slot::Speed => ("Playback speed", speed_label(player.speed), Some(Menu::Speed)),
-                                            Slot::Help => ("Keyboard shortcuts", "F1".to_string(), None),
-                                            _ => continue,
-                                        };
-                                        if widgets::menu_row(ui, label, &detail, false).clicked() {
-                                            match target {
-                                                Some(menu) => open = Some(menu),
-                                                None => {
-                                                    toggle_help = true;
-                                                    close = true;
-                                                }
+                            });
+                        }
+                        Menu::More => {
+                            // A row per control left out of the row, showing
+                            // its current setting; menus open in place of this one.
+                            widgets::menu_group(ui, GroupPos::Only, |ui| {
+                                for &slot in &self.more {
+                                    let current = |kind| {
+                                        player.tracks_of(kind).find(|t| t.selected).map_or("Off".to_string(), |t| ellipsize(&t.label, 22))
+                                    };
+                                    let (icon, label, detail, target) = match slot {
+                                        Slot::Subs => (Icon::Subtitles, "Subtitles", current(TrackKind::Sub), Some(Menu::Subtitles)),
+                                        Slot::Audio => (Icon::Audio, "Audio track", current(TrackKind::Audio), Some(Menu::Audio)),
+                                        Slot::Speed => (Icon::Timer, "Playback speed", speed_label(player.speed), Some(Menu::Speed)),
+                                        Slot::Help => (Icon::Keyboard, "Keyboard shortcuts", "F1".to_string(), None),
+                                        _ => continue,
+                                    };
+                                    if widgets::menu_row(ui, Some(icon), label, &detail, false).clicked() {
+                                        match target {
+                                            Some(menu) => open = Some(menu),
+                                            None => {
+                                                toggle_help = true;
+                                                close = true;
                                             }
                                         }
                                     }
                                 }
-                                Menu::Speed => {
-                                    widgets::menu_header(ui, "Playback speed");
-                                    for &s in SPEEDS {
-                                        let label = if s == 1.0 { "Normal".to_string() } else { speed_label(s) };
-                                        if widgets::menu_row(ui, &label, "", (player.speed - s).abs() < 1e-3).clicked() {
-                                            player.set_speed(s);
-                                            close = true;
-                                        }
-                                    }
+                            });
+                        }
+                        Menu::Speed => {
+                            widgets::menu_group(ui, GroupPos::Only, |ui| {
+                                widgets::menu_header(ui, "Playback speed");
+                                let labels: Vec<String> = QUICK_SPEEDS.iter().map(|&s| speed_label(s)).collect();
+                                let selected = QUICK_SPEEDS.iter().position(|s| (player.speed - s).abs() < 1e-3);
+                                if let Some(i) = widgets::segmented(ui, &labels, selected, Id::unique("speed-choices")) {
+                                    player.set_speed(QUICK_SPEEDS[i]);
+                                    close = true;
                                 }
-                            }
-                        });
-                    });
+                                let detail = if selected.is_none() { format!("Now {}", speed_label(player.speed)) } else { "Backspace".to_string() };
+                                if widgets::menu_row(ui, Some(Icon::Reset), "Normal speed", &detail, false).clicked() {
+                                    player.set_speed(1.0);
+                                    close = true;
+                                }
+                            });
+                        }
+                    }
+                });
             });
 
         let menu_rect = area.response.rect;
@@ -1050,93 +1191,128 @@ impl OpenPreviewApp {
         }
     }
 
+    /// While paused, a large play shape over the picture: it pops in as the
+    /// video stops and swells away as it starts again. Shown with the
+    /// controls, and for a moment after a pause from the keyboard.
+    fn paint_paused(&self, ui: &Ui, screen: Rect, now: f64, chrome: f32) {
+        let ctx = ui.ctx();
+        let paused = self.player.paused || self.player.eof;
+        let t = ctx.animate_bool_with_time(Id::unique("paused-shape"), paused && self.player.has_media(), 0.22);
+        if t <= 0.001 || self.player.loading || self.player.buffering {
+            return;
+        }
+        let recent = self.flash.map_or(0.0, |(_, t0)| (1.0 - ((now - t0) as f32 - 0.8).max(0.0) / 0.4).clamp(0.0, 1.0));
+        let alpha = t * chrome.max(recent);
+        if alpha <= 0.001 {
+            return;
+        }
+        if recent > 0.0 {
+            ctx.request_repaint();
+        }
+        let c = theme::pal();
+        let scale = if paused { 0.8 + 0.2 * t } else { 1.0 + 0.35 * (1.0 - t) };
+        let base = if screen.height() < 300.0 { 36.0 } else { 58.0 };
+        let r = base * scale;
+        let center = screen.center();
+        let p = ui.painter();
+        widgets::polar_shape(p, center, c.primary_container.gamma_multiply(alpha * 0.94), widgets::scallop(r, 9.0, 0.07, 0.0));
+        let icon = if self.player.eof { Icon::Replay } else { Icon::Play };
+        let nudge = if icon == Icon::Play { r * 0.05 } else { 0.0 };
+        icons::paint(p, icon, Rect::from_center_size(center + vec2(nudge, 0.0), Vec2::splat(r * 0.95)), c.on_primary_container.gamma_multiply(alpha));
+    }
+
     fn paint_osd(&mut self, ui: &Ui, screen: Rect, now: f64) {
         let p = ui.painter();
+        const LIFE: f64 = 1.4;
+        let fade = |age: f64| (((LIFE - age) / 0.3).min(age / 0.08)).clamp(0.0, 1.0) as f32;
+        let y = screen.top() + if screen.height() < 260.0 { 12.0 } else { 56.0 };
+        if let Some(t0) = self.volume_osd {
+            let age = now - t0;
+            if age < LIFE {
+                widgets::volume_pill(p, pos2(screen.center().x, y), self.player.volume, self.player.muted, fade(age));
+                ui.ctx().request_repaint();
+            } else {
+                self.volume_osd = None;
+            }
+        }
         if let Some((text, t0)) = &self.toast {
             let age = now - t0;
-            const LIFE: f64 = 1.4;
             if age < LIFE {
-                let alpha = (((LIFE - age) / 0.3).min(age / 0.08)).clamp(0.0, 1.0) as f32;
-                let y = screen.top() + if screen.height() < 260.0 { 28.0 } else { 58.0 };
-                widgets::chip(p, pos2(screen.center().x, y), Align2::CENTER_TOP, text, FontId::new(14.0, theme::semibold()), alpha);
+                let y = if self.volume_osd.is_some() { y + 64.0 } else { y };
+                widgets::pill(p, pos2(screen.center().x, y), Align2::CENTER_TOP, None, text, fade(age));
                 ui.ctx().request_repaint();
             } else {
                 self.toast = None;
             }
         }
-        if let Some((icon, t0)) = self.flash {
-            let age = (now - t0) as f32;
-            const LIFE: f32 = 0.55;
-            if age < LIFE {
-                let k = age / LIFE;
-                let alpha = 1.0 - k;
-                let radius = 36.0 * (1.0 + 0.3 * k);
-                let c = screen.center();
-                p.circle_filled(c, radius, Color32::from_black_alpha((120.0 * alpha) as u8));
-                let ir = Rect::from_center_size(c, Vec2::splat(radius * 0.9));
-                let ir = if icon == Icon::Play { ir.translate(vec2(radius * 0.06, 0.0)) } else { ir };
-                icons::paint(p, icon, ir, Color32::WHITE.gamma_multiply(alpha));
-                ui.ctx().request_repaint();
-            } else {
-                self.flash = None;
-            }
-        }
         if self.player.buffering || (self.player.loading && self.player.has_media()) {
-            icons::spinner(p, screen.center(), 22.0, now, Color32::from_white_alpha(220));
+            let size = if screen.height() < 300.0 { 56.0 } else { 76.0 };
+            widgets::loading_indicator(p, screen.center(), size, now, 1.0);
             ui.ctx().request_repaint();
         }
     }
 
     fn paint_help(&mut self, ctx: &egui::Context, screen: Rect) {
-        let shortcuts: &[(&str, &str)] = &[
-            ("Space / K", "Play / pause"),
-            ("← / →", "Seek 5s (Shift: 1s)"),
-            ("J / L", "Seek 10s"),
-            ("0 – 9", "Jump to 0% – 90%"),
-            (", / .", "Previous / next frame"),
-            ("↑ / ↓ / Wheel", "Volume"),
-            ("M", "Mute"),
-            ("S / A", "Cycle subtitles / audio"),
-            ("Z / X", "Subtitle delay −/+ 0.1s"),
-            ("[ / ] / Backspace", "Speed down / up / reset"),
-            ("F / Double-click", "Maximize / restore"),
-            ("P", "Keep on top"),
-            ("PgUp / PgDn", "Previous / next in playlist"),
-            ("Ctrl+O / Ctrl+V", "Open file / paste path or URL"),
+        let shortcuts: &[(&[&str], &str)] = &[
+            (&["Space", "K"], "Play / pause"),
+            (&["←", "→"], "Seek 5 s · Shift 1 s"),
+            (&["J", "L"], "Seek 10 s"),
+            (&["0–9"], "Jump to 0–90%"),
+            (&[",", "."], "Previous / next frame"),
+            (&["↑", "↓"], "Volume · wheel too"),
+            (&["M"], "Mute"),
+            (&["S", "A"], "Cycle subtitles / audio"),
+            (&["Z", "X"], "Subtitle delay −/+ 0.1 s"),
+            (&["[", "]", "Bksp"], "Speed down / up / normal"),
+            (&["F"], "Maximize · double-click"),
+            (&["P"], "Keep on top"),
+            (&["PgUp", "PgDn"], "Previous / next file"),
+            (&["Ctrl+O", "Ctrl+V"], "Open file / paste a link"),
         ];
         let mut open = true;
-        Area::new(Id::unique("help-panel"))
-            .order(Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .constrain_to(screen.shrink(8.0))
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(theme::PANEL)
-                    .corner_radius(10.0)
-                    .stroke(Stroke::new(1.0, theme::BG5))
-                    .shadow(Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(140) })
-                    .inner_margin(Margin::symmetric(20, 16))
-                    .show(ui, |ui| {
-                        ui.set_width(340.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Keyboard shortcuts").color(theme::COLOR1).size(15.0));
-                        });
-                        ui.add_space(8.0);
-                        ScrollArea::vertical().max_height(screen.height() - 120.0).show(ui, |ui| {
-                            for (k, v) in shortcuts {
-                                ui.horizontal(|ui| {
-                                    ui.add_sized([130.0, 22.0], egui::Label::new(egui::RichText::new(*k).color(theme::COLOR1).font(FontId::proportional(12.5))));
-                                    ui.label(egui::RichText::new(*v).color(theme::COLOR2).size(12.5));
-                                });
-                            }
-                        });
-                    });
-            });
+        Area::new(Id::unique("help-panel")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let c = theme::pal();
+            let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let p = ui.painter().clone();
+            p.rect_filled(screen, 0.0, c.scrim.gamma_multiply(0.62));
+
+            let two = screen.width() >= 660.0;
+            let rows = if two { shortcuts.len().div_ceil(2) } else { shortcuts.len() };
+            let w = if two { 720.0_f32.min(screen.width() - 32.0) } else { 380.0_f32.min(screen.width() - 24.0) };
+            let head = 58.0;
+            let row_h = ((screen.height() - 24.0 - head - 48.0) / rows as f32).clamp(20.0, 34.0);
+            let h = head + rows as f32 * row_h + 44.0;
+            let dialog = Rect::from_center_size(screen.center(), vec2(w, h));
+            p.add(Shadow { offset: [0, 16], blur: 48, spread: 0, color: c.scrim.gamma_multiply(0.6) }.as_shape(dialog, CornerRadius::same(28)));
+            p.rect_filled(dialog, 28.0, c.container_high);
+
+            let top = dialog.top() + 24.0;
+            let tile = Rect::from_min_size(pos2(dialog.left() + 28.0, top), vec2(44.0, 44.0));
+            p.rect_filled(tile, 14.0, c.tertiary_container);
+            icons::paint(&p, Icon::Keyboard, tile.shrink(10.0), c.on_tertiary_container);
+            p.text(pos2(tile.right() + 14.0, tile.center().y), Align2::LEFT_CENTER, "Keyboard shortcuts", FontId::new(22.0, theme::semibold()), c.on_surface);
+            let close = Rect::from_center_size(pos2(dialog.right() - 24.0 - 20.0, tile.center().y), vec2(40.0, 40.0));
+            if widgets::icon_button(ui, close, Icon::Close, Id::unique("help-close"), "").clicked() {
+                open = false;
+            }
+
+            let col_w = if two { (w - 56.0 - 24.0) / 2.0 } else { w - 56.0 };
+            let key_w = 150.0_f32.min(col_w * 0.45);
+            for (i, (keys, what)) in shortcuts.iter().enumerate() {
+                let (col, row) = if two { (i / rows, i % rows) } else { (0, i) };
+                let x = dialog.left() + 28.0 + col as f32 * (col_w + 24.0);
+                let y = top + head + row as f32 * row_h + row_h / 2.0;
+                let mut kx = x;
+                for k in keys.iter() {
+                    kx += widgets::keycap(&p, pos2(kx, y), k) + 4.0;
+                }
+                p.text(pos2(x + key_w, y), Align2::LEFT_CENTER, *what, FontId::proportional(14.0), c.on_surface_variant);
+            }
+        });
         if ctx.input(|i| i.pointer.any_pressed()) {
             open = false;
         }
         self.show_help = open;
-        let _ = screen;
     }
 }
 
@@ -1172,6 +1348,7 @@ impl eframe::App for OpenPreviewApp {
         }
 
         self.handle_input(&ctx);
+        self.update_colour(&ctx, now);
 
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.was_focused {
@@ -1259,7 +1436,7 @@ impl eframe::App for OpenPreviewApp {
             if show { 0.2 } else { 0.4 },
             egui::emath::easing::cubic_out,
         ) as f64;
-        let sub_pos = ((100.0 - sub_lift * (4500.0 / screen.height() as f64).min(25.0)) * 10.0).round() / 10.0;
+        let sub_pos = ((100.0 - sub_lift * (11000.0 / screen.height() as f64).min(40.0)) * 10.0).round() / 10.0;
         if sub_pos != self.sub_pos {
             self.sub_pos = sub_pos;
             self.player.mpv.set_double("sub-pos", sub_pos);
@@ -1283,6 +1460,9 @@ impl eframe::App for OpenPreviewApp {
             ctx.set_cursor_icon(CursorIcon::None);
         }
 
+        if has_media {
+            self.paint_paused(root, screen, now, alpha);
+        }
         if alpha > 0.01 {
             let mut chrome = root.new_child(UiBuilder::new().max_rect(screen).id_salt("chrome"));
             chrome.multiply_opacity(alpha);
@@ -1306,11 +1486,13 @@ impl eframe::App for OpenPreviewApp {
         // Drag-and-drop hint.
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering_files {
+            let c = theme::pal();
             let p = root.painter();
-            let r = screen.shrink(10.0);
-            p.rect_filled(r, 14.0, theme::BG1.gamma_multiply(0.6));
-            p.rect_stroke(r, 14.0, Stroke::new(1.5, theme::COLOR3), StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, "Drop to play", FontId::new(18.0, theme::semibold()), theme::TEXT);
+            p.rect_filled(screen, 0.0, c.scrim.gamma_multiply(0.7));
+            let r = screen.shrink(12.0);
+            p.rect_stroke(r, 24.0, Stroke::new(2.0, c.primary), StrokeKind::Inside);
+            icons::paint(p, Icon::Folder, Rect::from_center_size(r.center() - vec2(0.0, 26.0), Vec2::splat(36.0)), c.primary);
+            p.text(r.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Drop to play", FontId::new(18.0, theme::semibold()), c.on_surface);
         }
 
         self.paint_osd(root, screen, now);
@@ -1337,6 +1519,9 @@ impl eframe::App for OpenPreviewApp {
         if let (Some(out), Some(gl)) = (v.hdr.take(), gl) {
             out.destroy(gl);
         }
+        if let (Some(s), Some(gl)) = (v.sampler.take(), gl) {
+            s.destroy(gl);
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1357,21 +1542,23 @@ impl eframe::App for FatalApp {
         if bg.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        let pal = theme::pal();
         let p = root.painter();
-        p.rect_filled(screen, 0.0, theme::BG);
+        p.rect_filled(screen, 0.0, pal.surface);
         let c = screen.center();
-        p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, "libmpv not found", FontId::new(20.0, theme::semibold()), theme::TEXT);
+        icons::paint(p, Icon::Error, Rect::from_center_size(c - vec2(0.0, 84.0), Vec2::splat(36.0)), Color32::from_rgb(0xff, 0xb4, 0xab));
+        p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, "libmpv not found", FontId::new(22.0, theme::semibold()), pal.on_surface);
         p.text(
             c - vec2(0.0, 10.0),
             Align2::CENTER_CENTER,
             format!("Place {} next to the Open Preview executable.", crate::mpv::library_hint()),
             FontId::proportional(14.0),
-            theme::TEXT_DIM,
+            pal.on_surface_variant,
         );
-        let mut job = LayoutJob::simple(self.message.clone(), FontId::proportional(12.0), theme::TEXT_DIM, screen.width() - 60.0);
+        let mut job = LayoutJob::simple(self.message.clone(), FontId::proportional(12.0), pal.on_surface_variant, screen.width() - 60.0);
         job.halign = egui::Align::Center;
         let g = p.layout_job(job);
-        p.galley(pos2(c.x, c.y + 20.0), g, theme::TEXT_DIM);
+        p.galley(pos2(c.x, c.y + 20.0), g, pal.on_surface_variant);
         let close = Rect::from_min_size(pos2(screen.right() - CHROME_INSET - CONTROL_W, screen.top() + CHROME_INSET), vec2(CONTROL_W, CONTROL_H));
         if widgets::window_control(root, close, WindowGlyph::Close, Id::unique("close"), "").clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);

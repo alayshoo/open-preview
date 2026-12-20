@@ -317,3 +317,83 @@ fn hdr_compositor() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Colour from the picture: the sampler the window uses shrinks what mpv drew,
+/// SDR and HDR (PQ, as the compositor holds it), and the shrunk frame must
+/// still hold the pattern's colours, so the palette follows the real picture.
+#[test]
+fn colour_sample() {
+    use crate::accent::{SAMPLE_H, SAMPLE_W, Sampler, pq_to_srgb, seed_hue};
+    if let Err(e) = super::libmpv_loads() {
+        return super::unavailable(&format!("libmpv: {e}"));
+    }
+    if let Err(e) = egl() {
+        return super::unavailable(&format!("OpenGL: {e}"));
+    }
+    let (w, h) = (320usize, 180usize);
+    let mut failures = Vec::new();
+    for (file, pq) in [("h264-bt709.mkv", false), ("hdr10-hevc.mkv", true)] {
+        let case = super::cases::find(file).unwrap();
+        let path = match super::fixtures::get(case) {
+            Ok(p) => p,
+            Err(e) => return super::unavailable(&e),
+        };
+        let display = crate::hdr::Display { peak_nits: 1000.0, sdr_white_nits: 203.0 };
+        let target: Vec<(&'static str, String)> = crate::hdr::mpv_target(pq.then_some(display)).into();
+        let mut extra: Vec<(&'static str, &str)> = target.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        extra.push(("sid", "no"));
+        let sample = with_context(|gl, gpa| unsafe {
+            let sampler = Sampler::new(gl)?;
+            let sample = if pq {
+                let comp = crate::hdr::Compositor::new(gl, [w as u32, h as u32])?;
+                let video = &comp.video;
+                let played = play(gpa, &path.to_string_lossy(), &extra, |rc| {
+                    rc.render(video.fbo.0.get() as i32, w as i32, h as i32, true, video.format as i32)
+                });
+                let sample = sampler.grab(gl, video.fbo.0.get(), w as i32, h as i32, true);
+                comp.destroy(gl);
+                played.map(|_| sample)
+            } else {
+                let t = Target::new(gl, w as i32, h as i32)?;
+                let played = play(gpa, &path.to_string_lossy(), &extra, |rc| rc.render(t.fbo.0.get() as i32, w as i32, h as i32, false, 0));
+                let sample = sampler.grab(gl, t.fbo.0.get(), w as i32, h as i32, false);
+                t.delete(gl);
+                played.map(|_| sample)
+            };
+            sampler.destroy(gl);
+            sample
+        });
+        let sample = match sample {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{file}: render failed: {e}"));
+                continue;
+            }
+        };
+        // Quadrant centres; rows may run either way up, so match each
+        // quadrant against the pattern's colour in either row.
+        let (sw, sh) = (SAMPLE_W as usize, SAMPLE_H as usize);
+        let at = |fx: f64, fy: f64| {
+            let i = ((fy * sh as f64) as usize * sw + (fx * sw as f64) as usize) * 4;
+            let p = &sample.rgba[i..i + 3];
+            if pq {
+                let c = pq_to_srgb(p[0], p[1], p[2]);
+                [c.red, c.green, c.blue]
+            } else {
+                [p[0], p[1], p[2]]
+            }
+        };
+        let got = [at(0.25, 0.25), at(0.75, 0.25), at(0.25, 0.75), at(0.75, 0.75)];
+        let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= case.tol.max(12));
+        let p = super::PATTERN;
+        let upright = (0..4).all(|n| close(got[n], p[n]));
+        let flipped = (0..4).all(|n| close(got[n], p[(n + 2) % 4]));
+        if !upright && !flipped {
+            failures.push(format!("{file}: sampled {got:?}, want {p:?}"));
+        }
+        if seed_hue(&sample).is_none() {
+            failures.push(format!("{file}: no colour found in the pattern"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

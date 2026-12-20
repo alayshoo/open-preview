@@ -14,8 +14,13 @@ Figtree (embedded in open-preview.exe)
   (https://github.com/erikdkennedy/figtree). Licensed under the SIL Open Font
   License, Version 1.1, reproduced in full at the end of this file.
 
-Rust crates (egui, eframe, winit, glow, rfd, windows-rs, serde, and their
-dependencies) are used under the MIT and/or Apache-2.0 licenses.
+Material Symbols Rounded (subset, embedded in open-preview.exe)
+  Copyright 2022 Google Inc. (https://github.com/google/material-design-icons).
+  Licensed under the SIL Open Font License, Version 1.1, reproduced in full
+  at the end of this file.
+
+Rust crates (egui, eframe, winit, glow, rfd, windows-rs, serde,
+material-colors, and their dependencies) are used under the MIT and/or Apache-2.0 licenses.
 
 
 Copyright 2022 The Figtree Project Authors (https://github.com/erikdkennedy/figtree)
