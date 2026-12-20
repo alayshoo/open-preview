@@ -10,7 +10,7 @@ use egui::{
 use egui_glow::glow::{self, HasContext};
 use serde::{Deserialize, Serialize};
 
-use crate::accent::{Accent, Sample, Sampler};
+use crate::accent::{Accent, Sample, Sampler, Showing};
 use crate::formats::{self, is_subtitle};
 use crate::hdr;
 use crate::mpv::{Mpv, ProcAddress, RenderContext};
@@ -516,9 +516,15 @@ impl OpenPreviewApp {
                         Some(out) => (out.video_target().0 as u32, true),
                         None => (fbo as u32, false),
                     };
-                    if let Some(s) = &v.sampler {
-                        v.sample = Some(unsafe { s.grab(gl, source.0, w as i32, h as i32, source.1) });
+                    if let Some(s) = &mut v.sampler {
+                        unsafe { s.start(gl, source.0, w as i32, h as i32, source.1) };
                     }
+                }
+                // A frame grabbed a frame or two ago, read back by now.
+                if let Some(s) = &mut v.sampler
+                    && let Some(sample) = unsafe { s.poll(gl) }
+                {
+                    v.sample = Some(sample);
                 }
                 // mpv leaves its own GL state behind; put back what egui relies on.
                 unsafe {
@@ -623,25 +629,38 @@ impl OpenPreviewApp {
     /// what it finds; see `accent`.
     fn update_colour(&mut self, ctx: &egui::Context, now: f64) {
         let loading = self.player.loading;
-        if loading && !self.was_loading {
-            self.accent.new_file();
-        }
+        let new_file = loading && !self.was_loading;
         self.was_loading = loading;
-        let showing = self.player.has_media() && self.player.has_video() && !loading;
+        let showing = if loading {
+            Showing::Loading
+        } else if self.player.has_media() && self.player.has_video() {
+            Showing::Video
+        } else {
+            Showing::Nothing
+        };
         let sample = {
             let mut v = self.video.lock().unwrap();
+            if new_file {
+                // A frame of the last file still on its way isn't this one's.
+                self.accent.new_file();
+                v.sample_request = false;
+                v.sample = None;
+            }
             if self.accent.want_sample(now, showing, self.player.time_pos) {
                 v.sample_request = true;
                 ctx.request_repaint();
             }
-            v.sample.take()
+            // Keep frames coming while a grab is read back, even when paused.
+            let grabbing = v.sampler.as_ref().is_some_and(Sampler::busy);
+            (v.sample.take(), grabbing)
         };
+        let (sample, grabbing) = sample;
         if let Some(s) = sample {
             self.accent.analyse(s);
         }
         let (palette, changing) = self.accent.palette(now);
         theme::set(ctx, palette);
-        if changing {
+        if changing || grabbing {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
@@ -808,13 +827,16 @@ impl OpenPreviewApp {
         widgets::vertical_gradient(&p, Rect::from_min_max(pos2(screen.left(), screen.bottom() - 190.0), screen.max), 0.0, 0.92);
 
         // 16px sides; the seek bar spans the window above a row of 48px
-        // buttons with no containers of their own.
-        let btn = 48.0;
+        // buttons with no containers of their own. Small windows (picture in
+        // picture) get a tighter row, so the bar stays clear of the title
+        // bar's buttons and the row of the time readout.
+        let compact = width < 420.0 || screen.height() < 260.0;
+        let btn = if compact { 40.0 } else { 48.0 };
         let gap = 2.0;
         let one = btn + gap;
-        let side = 16.0;
+        let side = if compact { 8.0 } else { 16.0 };
         let row_y = screen.bottom() - side - btn / 2.0;
-        let seek_y = row_y - btn / 2.0 - 22.0;
+        let seek_y = (row_y - btn / 2.0 - if compact { 14.0 } else { 22.0 }).max(screen.top() + TOP_BAR_H + 16.0);
         let seek_rect = Rect::from_min_max(pos2(screen.left() + 24.0, seek_y - 16.0), pos2(screen.right() - 24.0, seek_y + 16.0));
         self.bottom_rect = Rect::from_min_max(pos2(screen.left(), seek_rect.top() - 16.0), screen.max);
 
@@ -843,7 +865,7 @@ impl OpenPreviewApp {
         // Play, the current time and maximize always show. The rest come in
         // by priority while they fit, measured from the real widths rather
         // than fixed breakpoints, and the menus left out go under "More".
-        let play_w = 72.0;
+        let play_w = if compact { 56.0 } else { 72.0 };
         let vol_w = 140.0;
         let bold = FontId::new(14.0, theme::semibold());
         let regular = FontId::proportional(14.0);
@@ -887,9 +909,11 @@ impl OpenPreviewApp {
         };
         let mut shown = fit(room);
         if !left_out(&shown).is_empty() {
-            shown = fit(room - one);
+            // Room for "More" first; with none, the menus stay on the keyboard
+            // rather than have the button cover the time.
+            shown = if room >= one { fit(room - one) } else { Vec::new() };
         }
-        self.more = left_out(&shown);
+        self.more = if room >= one { left_out(&shown) } else { Vec::new() };
         if self.more.is_empty() && matches!(self.menu, Some((Menu::More, _))) {
             self.menu = None;
         }

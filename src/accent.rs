@@ -8,7 +8,7 @@
 //! to speak of (black, grey, a fade) leaves the palette as it is; a file whose
 //! frames never have any keeps the default deep blue.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui_glow::glow::{self, HasContext};
 use material_colors::color::Rgb;
@@ -35,64 +35,138 @@ pub struct Sample {
     pub pq: bool,
 }
 
-/// GL objects for shrinking a frame and reading it back.
+/// The frame is first blitted to this size, then averaged down by mipmaps to
+/// `SAMPLE_W`×`SAMPLE_H` (two levels), so every pixel of the sample stands for
+/// a patch of the picture rather than a single point of it.
+const SHRINK_LEVELS: i32 = 2;
+
+/// GL objects for shrinking a frame and reading it back without stalling:
+/// the read goes into a pixel buffer, and is picked up a frame or two later
+/// once its fence has passed.
 pub struct Sampler {
-    fbo: glow::Framebuffer,
     texture: glow::Texture,
+    /// Level 0 of `texture`, to blit into.
+    big: glow::Framebuffer,
+    /// The level `SHRINK_LEVELS` of `texture`, to read from.
+    small: glow::Framebuffer,
+    pbo: glow::Buffer,
+    in_flight: Option<(GlFence, bool)>,
 }
+
+/// A GL sync object. It's a raw pointer, but only ever used on the GL thread,
+/// as the rest of `Sampler` is.
+#[derive(Clone, Copy)]
+struct GlFence(glow::Fence);
+// SAFETY: see above; the handle is never touched off the GL thread.
+unsafe impl Send for GlFence {}
 
 impl Sampler {
     pub unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let texture = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                SAMPLE_W,
-                SAMPLE_H,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(None),
-            );
+            for level in 0..=SHRINK_LEVELS {
+                let (w, h) = (SAMPLE_W << (SHRINK_LEVELS - level), SAMPLE_H << (SHRINK_LEVELS - level));
+                let empty = glow::PixelUnpackData::Slice(None);
+                gl.tex_image_2d(glow::TEXTURE_2D, level, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, empty);
+            }
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, SHRINK_LEVELS);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
             gl.bind_texture(glow::TEXTURE_2D, None);
-            let fbo = gl.create_framebuffer()?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            let pbo = gl.create_buffer()?;
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo));
+            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, SAMPLE_W * SAMPLE_H * 4, glow::STREAM_READ);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            let mut fbos = Vec::new();
+            let mut status = glow::FRAMEBUFFER_COMPLETE;
+            for level in [0, SHRINK_LEVELS] {
+                let fbo = gl.create_framebuffer()?;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), level);
+                let s = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                if s != glow::FRAMEBUFFER_COMPLETE {
+                    status = s;
+                }
+                fbos.push(fbo);
+            }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            let sampler = Sampler { texture, big: fbos[0], small: fbos[1], pbo, in_flight: None };
             if status != glow::FRAMEBUFFER_COMPLETE {
-                gl.delete_framebuffer(fbo);
-                gl.delete_texture(texture);
+                sampler.destroy(gl);
                 return Err(format!("sample framebuffer incomplete: {status:#x}"));
             }
-            Ok(Sampler { fbo, texture })
+            Ok(sampler)
         }
     }
 
-    /// Shrinks what `source` (0: the window) holds, `w`×`h`, and reads it
-    /// back. Leaves no framebuffer bound; the caller binds its own again.
-    pub unsafe fn grab(&self, gl: &glow::Context, source: u32, w: i32, h: i32, pq: bool) -> Sample {
-        let mut rgba = vec![0u8; (SAMPLE_W * SAMPLE_H * 4) as usize];
+    /// A read is under way.
+    pub fn busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Starts shrinking what `source` (0: the window) holds, `w`×`h`; `poll`
+    /// gives the result. Does nothing while a read is under way. Leaves no
+    /// framebuffer or pixel buffer bound; the caller binds its own again.
+    pub unsafe fn start(&mut self, gl: &glow::Context, source: u32, w: i32, h: i32, pq: bool) {
+        if self.busy() {
+            return;
+        }
         unsafe {
             let source = std::num::NonZeroU32::new(source).map(glow::NativeFramebuffer);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, source);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
-            gl.blit_framebuffer(0, 0, w, h, 0, 0, SAMPLE_W, SAMPLE_H, glow::COLOR_BUFFER_BIT, glow::LINEAR);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
-            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.big));
+            let (bw, bh) = (SAMPLE_W << SHRINK_LEVELS, SAMPLE_H << SHRINK_LEVELS);
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, bw, bh, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.small));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.pbo));
+            // Whatever mpv left, a tight read from the start.
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            gl.read_pixels(0, 0, SAMPLE_W, SAMPLE_H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut rgba)));
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+            gl.read_pixels(0, 0, SAMPLE_W, SAMPLE_H, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::BufferOffset(0));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if let Ok(fence) = gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
+                gl.flush();
+                self.in_flight = Some((GlFence(fence), pq));
+            }
         }
-        Sample { rgba, pq }
+    }
+
+    /// The shrunk frame, once the GPU has it ready.
+    pub unsafe fn poll(&mut self, gl: &glow::Context) -> Option<Sample> {
+        let (GlFence(fence), pq) = self.in_flight?;
+        unsafe {
+            let state = gl.client_wait_sync(fence, 0, 0);
+            if state != glow::ALREADY_SIGNALED && state != glow::CONDITION_SATISFIED {
+                return None;
+            }
+            gl.delete_sync(fence);
+            self.in_flight = None;
+            let len = (SAMPLE_W * SAMPLE_H * 4) as usize;
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.pbo));
+            let ptr = gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, len as i32, glow::MAP_READ_BIT);
+            let rgba = (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, len).to_vec());
+            if !ptr.is_null() {
+                gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            rgba.map(|rgba| Sample { rgba, pq })
+        }
     }
 
     pub fn destroy(self, gl: &glow::Context) {
         unsafe {
-            gl.delete_framebuffer(self.fbo);
+            if let Some((GlFence(fence), _)) = self.in_flight {
+                gl.delete_sync(fence);
+            }
+            gl.delete_framebuffer(self.big);
+            gl.delete_framebuffer(self.small);
+            gl.delete_buffer(self.pbo);
             gl.delete_texture(self.texture);
         }
     }
@@ -145,6 +219,17 @@ pub(crate) fn pq_to_srgb(r: u8, g: u8, b: u8) -> Rgb {
     Rgb::new(enc(lin[0]), enc(lin[1]), enc(lin[2]))
 }
 
+/// What the window shows, for sampling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Showing {
+    /// No file, or one without a picture.
+    Nothing,
+    /// A file is opening.
+    Loading,
+    /// Video frames.
+    Video,
+}
+
 /// When to sample, and the palette fading between what the samples say.
 pub struct Accent {
     from: Palette,
@@ -157,6 +242,8 @@ pub struct Accent {
     file_since: Option<f64>,
     /// Whether a sample of this file has given a colour yet.
     file_colored: bool,
+    /// When the frame being grabbed was asked for.
+    awaiting: Option<f64>,
     pending: Option<Receiver<Option<f64>>>,
 }
 
@@ -172,28 +259,36 @@ impl Default for Accent {
             last_pos: f64::NAN,
             file_since: None,
             file_colored: false,
+            awaiting: None,
             pending: None,
         }
     }
 }
 
 impl Accent {
-    /// Call once a frame. `video`: a video is open and showing frames.
-    /// Returns whether to grab this frame for a sample.
-    pub fn want_sample(&mut self, now: f64, video: bool, pos: f64) -> bool {
-        if !video {
-            if self.file_since.take().is_some() {
-                // Back to the empty window: back to blue.
+    /// Call once a frame. Returns whether to grab this frame for a sample.
+    pub fn want_sample(&mut self, now: f64, state: Showing, pos: f64) -> bool {
+        match state {
+            // Between files the last colour stays, so a playlist doesn't
+            // flash blue at every change.
+            Showing::Loading => return false,
+            // The empty window, or a file with no picture: blue.
+            Showing::Nothing => {
+                self.file_since = None;
                 self.go_to(now, DEFAULT_HUE);
+                return false;
             }
-            return false;
+            Showing::Video => {}
         }
         let since = *self.file_since.get_or_insert_with(|| {
             self.file_colored = false;
             self.last_pos = f64::NAN;
             now
         });
-        if self.pending.is_some() || now - since < 0.4 {
+        // One frame at a time; one asked for that never came (no render that
+        // frame) is given up on after a while.
+        let awaiting = self.awaiting.is_some_and(|t| now - t < 2.0);
+        if self.pending.is_some() || awaiting || now - since < 0.4 {
             return false;
         }
         let due = self.last_pos.is_nan()
@@ -202,17 +297,26 @@ impl Accent {
         if due {
             self.last_sample = now;
             self.last_pos = pos;
+            self.awaiting = Some(now);
         }
         due
     }
 
-    /// A new file is loading: its first frames get sampled afresh.
+    /// A new file is loading: its first frames get sampled afresh, and a
+    /// result still coming for the last one is dropped.
     pub fn new_file(&mut self) {
         self.file_since = None;
+        self.awaiting = None;
+        self.pending = None;
     }
 
     /// Hands a grabbed frame to a worker to find its colour.
+    /// A frame that wasn't asked for (the last file's, read back late) is
+    /// dropped.
     pub fn analyse(&mut self, sample: Sample) {
+        if self.awaiting.take().is_none() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
@@ -222,9 +326,13 @@ impl Accent {
 
     /// The palette for this frame, and whether it's still changing.
     pub fn palette(&mut self, now: f64) -> (Palette, bool) {
-        if let Some(rx) = &self.pending
-            && let Ok(result) = rx.try_recv()
-        {
+        let result = match self.pending.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => Some(result),
+            // The worker died (a panic in the quantizer): no colour this time.
+            Some(Err(TryRecvError::Disconnected)) => Some(None),
+            Some(Err(TryRecvError::Empty)) | None => None,
+        };
+        if let Some(result) = result {
             self.pending = None;
             match result {
                 Some(hue) => {
@@ -301,5 +409,35 @@ mod tests {
         assert!(!changing);
         assert_eq!(end, Palette::from_hue(140.0));
         assert_ne!(mid, end);
+    }
+
+    #[test]
+    fn a_dead_worker_ends_the_sample() {
+        let mut a = Accent::default();
+        let (tx, rx) = mpsc::channel::<Option<f64>>();
+        a.pending = Some(rx);
+        drop(tx);
+        let (_, changing) = a.palette(10.0);
+        assert!(!changing);
+        assert!(a.pending.is_none());
+        // And sampling goes on.
+        assert!(a.want_sample(10.0, Showing::Video, 0.0) || a.want_sample(10.5, Showing::Video, 0.0));
+    }
+
+    #[test]
+    fn colour_holds_between_files() {
+        let mut a = Accent::default();
+        a.go_to(0.0, 140.0);
+        a.new_file();
+        assert!(!a.want_sample(5.0, Showing::Loading, 0.0));
+        assert_eq!(a.hue, 140.0);
+        // A result for the last file, arriving late, is dropped, and so is a
+        // frame it grabbed.
+        assert!(a.pending.is_none());
+        a.analyse(Sample { rgba: vec![0; 4], pq: false });
+        assert!(a.pending.is_none());
+        // Closing the file goes back to blue.
+        a.want_sample(6.0, Showing::Nothing, 0.0);
+        assert_eq!(a.hue, DEFAULT_HUE);
     }
 }

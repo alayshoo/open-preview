@@ -554,13 +554,18 @@ pub fn volume_slider(ui: &mut Ui, rect: Rect, id: Id, value: f64, max: f64, icon
     let span = width - 4.0;
     let head_x = lo + frac * span;
 
+    // The icon sits at the start of the filled part; when the handle is too
+    // close to the start for it, it moves just past the handle.
+    let icon_x = if head_x > left + ICON_ZONE { left + 16.0 } else { head_x + GAP + 14.0 };
+    let icon_rect = Rect::from_center_size(pos2(icon_x, rect.center().y), Vec2::splat(18.0));
+
     let held = resp.is_pointer_button_down_on();
     let mode_id = id.with("mode");
     let mut out = SliderEvent::None;
     if let Some(pointer) = resp.interact_pointer_pos().filter(|_| held) {
         if ctx.input(|i| i.pointer.primary_pressed()) {
             // 0: pressed on the icon (a click, until it moves); 1: dragging.
-            let on_icon = pointer.x < left + ICON_ZONE && head_x > left + ICON_ZONE;
+            let on_icon = (pointer.x - icon_x).abs() < ICON_ZONE / 2.0;
             ctx.data_mut(|d| d.insert_temp(mode_id, if on_icon { 0u8 } else { 1u8 }));
         }
         let mut mode: u8 = ctx.data(|d| d.get_temp(mode_id)).unwrap_or(1);
@@ -599,12 +604,8 @@ pub fn volume_slider(ui: &mut Ui, rect: Rect, id: Id, value: f64, max: f64, icon
         }
     }
     p.rect_filled(Rect::from_center_size(pos2(head_x, track.center().y), vec2(head_w, head_h)), head_w / 2.0, c.primary);
-    // The icon sits in whichever part of the track is under it.
-    let icon_rect = Rect::from_center_size(pos2(left + 16.0, track.center().y), Vec2::splat(18.0));
-    let icon_color = if act_end > icon_rect.right() + 2.0 { c.on_primary } else { c.on_secondary_container };
-    if head_x - icon_rect.center().x > 14.0 || head_x - icon_rect.center().x < -14.0 {
-        icons::paint_cut(p, icon, SymbolCut::Fill, icon_rect, icon_color);
-    }
+    let icon_color = if icon_x < head_x { c.on_primary } else { c.on_secondary_container };
+    icons::paint_cut(p, icon, SymbolCut::Fill, icon_rect, icon_color);
     if resp.hovered() || held {
         ctx.set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -765,4 +766,62 @@ pub fn segmented(ui: &mut Ui, labels: &[String], selected: Option<usize>, id: Id
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Presses at `x` and lets go at `to`, a frame each, on a 140px volume
+    /// slider showing `value` of 130; returns what the slider said.
+    fn press(value: f64, x: f32, to: f32) -> Vec<SliderEvent> {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(140.0, 48.0));
+        let y = rect.center().y;
+        let events = [
+            vec![egui::Event::PointerMoved(pos2(x, y))],
+            vec![egui::Event::PointerButton { pos: pos2(x, y), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+            vec![egui::Event::PointerMoved(pos2(to, y))],
+            vec![egui::Event::PointerButton { pos: pos2(to, y), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            vec![],
+        ];
+        let mut out = Vec::new();
+        for (n, events) in events.into_iter().enumerate() {
+            let input = egui::RawInput { events, time: Some(n as f64 * 0.05), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                out.push(volume_slider(ui, rect, Id::unique("v"), value, 130.0, Icon::Muted));
+            });
+        }
+        out
+    }
+
+    fn clicked(events: &[SliderEvent]) -> bool {
+        events.iter().any(|e| matches!(e, SliderEvent::IconClicked))
+    }
+
+    fn set(events: &[SliderEvent]) -> bool {
+        events.iter().any(|e| matches!(e, SliderEvent::Value(_)))
+    }
+
+    #[test]
+    fn the_icon_mutes_and_unmutes() {
+        // Loud: the icon at the start of the filled part.
+        let e = press(100.0, 26.0, 26.0);
+        assert!(clicked(&e) && !set(&e));
+        // Muted (or quiet): the icon past the handle, and still a click.
+        let e = press(0.0, 31.0, 31.0);
+        assert!(clicked(&e) && !set(&e));
+        let e = press(5.0, 36.0, 36.0);
+        assert!(clicked(&e) && !set(&e));
+    }
+
+    #[test]
+    fn dragging_sets_the_volume() {
+        let e = press(100.0, 120.0, 60.0);
+        assert!(set(&e) && !clicked(&e));
+        // Even starting on the icon, once the pointer moves.
+        let e = press(100.0, 26.0, 100.0);
+        assert!(set(&e) && !clicked(&e));
+    }
 }

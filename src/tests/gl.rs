@@ -343,22 +343,36 @@ fn colour_sample() {
         let mut extra: Vec<(&'static str, &str)> = target.iter().map(|(k, v)| (*k, v.as_str())).collect();
         extra.push(("sid", "no"));
         let sample = with_context(|gl, gpa| unsafe {
-            let sampler = Sampler::new(gl)?;
+            let mut sampler = Sampler::new(gl)?;
+            // As the window does: start the read, pick it up once it's ready.
+            let read = |sampler: &mut Sampler, fbo: u32, pq: bool| {
+                sampler.start(gl, fbo, w as i32, h as i32, pq);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(s) = sampler.poll(gl) {
+                        return Ok(s);
+                    }
+                    if Instant::now() > deadline {
+                        return Err("sample never read back".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
             let sample = if pq {
                 let comp = crate::hdr::Compositor::new(gl, [w as u32, h as u32])?;
                 let video = &comp.video;
                 let played = play(gpa, &path.to_string_lossy(), &extra, |rc| {
                     rc.render(video.fbo.0.get() as i32, w as i32, h as i32, true, video.format as i32)
                 });
-                let sample = sampler.grab(gl, video.fbo.0.get(), w as i32, h as i32, true);
+                let sample = read(&mut sampler, video.fbo.0.get(), true);
                 comp.destroy(gl);
-                played.map(|_| sample)
+                played.and(sample)
             } else {
                 let t = Target::new(gl, w as i32, h as i32)?;
                 let played = play(gpa, &path.to_string_lossy(), &extra, |rc| rc.render(t.fbo.0.get() as i32, w as i32, h as i32, false, 0));
-                let sample = sampler.grab(gl, t.fbo.0.get(), w as i32, h as i32, false);
+                let sample = read(&mut sampler, t.fbo.0.get(), false);
                 t.delete(gl);
-                played.map(|_| sample)
+                played.and(sample)
             };
             sampler.destroy(gl);
             sample

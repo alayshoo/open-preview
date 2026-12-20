@@ -180,9 +180,13 @@ pub fn install(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    let p = pal();
-    apply_style(ctx, &p);
     ctx.all_styles_mut(|style| {
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = Color32::BLACK;
+        // Tooltips: Material's plain tooltip, a small rounded container.
+        style.visuals.window_stroke = egui::Stroke::NONE;
+        style.visuals.window_corner_radius = egui::CornerRadius::same(8);
+        style.visuals.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::TRANSPARENT };
         // Scrollbars beside the content rather than over it: a 6px rounded
         // thumb, no track.
         let mut scroll = egui::style::ScrollStyle::solid();
@@ -198,22 +202,21 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.scroll = scroll;
         style.interaction.tooltip_delay = 0.4;
     });
+    apply_style(ctx, &pal());
 }
 
+/// The colours of egui's own widgets (tooltips, scrollbars, selection): only
+/// what the palette changes, as this runs every frame of a fade.
 fn apply_style(ctx: &egui::Context, p: &Palette) {
     let p = *p;
     ctx.all_styles_mut(move |style| {
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::BLACK;
-        style.visuals.window_fill = p.container_highest;
-        style.visuals.override_text_color = Some(p.on_surface);
-        style.visuals.selection.bg_fill = p.primary_container;
-        // Tooltips: Material's plain tooltip, a small rounded container.
-        style.visuals.window_stroke = egui::Stroke::NONE;
-        style.visuals.window_corner_radius = egui::CornerRadius::same(8);
-        style.visuals.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: p.scrim.gamma_multiply(0.6) };
-        style.visuals.widgets.inactive.bg_fill = p.outline_variant;
-        style.visuals.widgets.hovered.bg_fill = p.on_surface_variant;
-        style.visuals.widgets.active.bg_fill = p.on_surface_variant;
+        let v = &mut style.visuals;
+        v.window_fill = p.container_highest;
+        v.override_text_color = Some(p.on_surface);
+        v.selection.bg_fill = p.primary_container;
+        v.popup_shadow.color = p.scrim.gamma_multiply(0.6);
+        v.widgets.inactive.bg_fill = p.outline_variant;
+        v.widgets.hovered.bg_fill = p.on_surface_variant;
+        v.widgets.active.bg_fill = p.on_surface_variant;
     });
 }
