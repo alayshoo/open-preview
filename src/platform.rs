@@ -28,11 +28,23 @@ pub fn is_default_video_player() -> Option<bool> {
 #[cfg(not(windows))]
 pub fn open_default_apps_settings() {}
 
+/// What playback needs kept awake: nothing, the system (audio), or the
+/// system and the display (video).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Awake {
+    No = 0,
+    System = 1,
+    Display = 2,
+}
+
+#[cfg(not(windows))]
+pub fn keep_awake(_awake: Awake) {}
+
 #[cfg(windows)]
 mod win {
     use std::cell::Cell;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -40,6 +52,7 @@ mod win {
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
     use windows::Win32::UI::Shell::{
         ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, AssocQueryStringW, DefSubclassProc, SetWindowSubclass, ShellExecuteW,
     };
@@ -114,6 +127,25 @@ mod win {
         unsafe {
             ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppMachine=Open%20Preview"), None, None, SW_SHOWNORMAL);
         }
+    }
+
+    /// mpv's `stop-screensaver` only works when mpv owns the window, so with
+    /// the render API it's up to us: while video plays, keep the screen from
+    /// dimming and turning off; while audio plays, keep the system from
+    /// sleeping but let the screen go. Called every frame; only a change
+    /// reaches Windows. The state belongs to the calling thread, which is
+    /// always the UI thread, and lapses on its own when the process exits.
+    pub fn keep_awake(awake: super::Awake) {
+        static LAST: AtomicU8 = AtomicU8::new(super::Awake::No as u8);
+        if LAST.swap(awake as u8, Ordering::Relaxed) == awake as u8 {
+            return;
+        }
+        let flags = match awake {
+            super::Awake::No => ES_CONTINUOUS,
+            super::Awake::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+            super::Awake::Display => ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+        };
+        unsafe { SetThreadExecutionState(flags) };
     }
 
     pub fn work_area() -> Option<egui::Rect> {

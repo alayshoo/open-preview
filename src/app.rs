@@ -1180,6 +1180,12 @@ impl eframe::App for OpenPreviewApp {
         self.was_focused = focused;
 
         let has_media = self.player.has_media();
+        let playing = has_media && !self.player.paused && !self.player.eof;
+        platform::keep_awake(match (playing, self.player.has_video()) {
+            (false, _) => platform::Awake::No,
+            (true, false) => platform::Awake::System,
+            (true, true) => platform::Awake::Display,
+        });
         let maximized = Self::is_maximized(&ctx);
 
         // Activity tracking for the auto-hiding chrome.
