@@ -1,8 +1,8 @@
-//! The UI's colour, taken from the picture every so often.
+//! The UI's colour, taken from the picture.
 //!
-//! Now and then (when a file starts, after a seek, and every few seconds
-//! while it plays) the frame on screen is shrunk on the GPU to 128×72 and
-//! read back. Off the UI thread, Material's quantizer and scorer pick the
+//! Once when a file starts, and again each time the controls come back after
+//! hiding, the frame on screen is shrunk on the GPU to 128×72 and read back;
+//! while the controls are up the colour holds still. Off the UI thread, Material's quantizer and scorer pick the
 //! colour that best represents it, as Android does for wallpapers, and the UI
 //! fades to a palette built around that colour's hue. A frame with no colour
 //! to speak of (black, grey, a fade) leaves the palette as it is; a file whose
@@ -21,10 +21,11 @@ use crate::ui::theme::{DEFAULT_HUE, Palette};
 pub const SAMPLE_W: i32 = 128;
 pub const SAMPLE_H: i32 = 72;
 
-/// Seconds between samples while a video plays.
-const EVERY: f64 = 8.0;
-/// How long the palette takes to follow a new colour.
+/// How long the palette takes to follow a new file's colour.
 const FADE: f64 = 1.2;
+/// The same when the controls come back: about as long as they take to
+/// fade in, so they arrive in the new colour rather than change in view.
+const QUICK_FADE: f64 = 0.2;
 /// Hue changes smaller than this, in degrees, aren't worth a fade.
 const MIN_SHIFT: f64 = 8.0;
 
@@ -251,9 +252,15 @@ pub struct Accent {
     from: Palette,
     to: Palette,
     started: f64,
+    /// How long the current fade takes.
+    fade: f64,
     hue: f64,
-    last_sample: f64,
-    last_pos: f64,
+    /// Whether this file's first frame has been asked for.
+    sampled: bool,
+    /// The controls came back: sample the frame they come back over.
+    resample: bool,
+    /// The fade the next sample's colour gets.
+    next_fade: f64,
     /// When the current file finished loading; `None` while there isn't one.
     file_since: Option<f64>,
     /// Whether a sample of this file has given a colour yet.
@@ -270,9 +277,11 @@ impl Default for Accent {
             from: p,
             to: p,
             started: 0.0,
+            fade: FADE,
             hue: DEFAULT_HUE,
-            last_sample: f64::NEG_INFINITY,
-            last_pos: f64::NAN,
+            sampled: false,
+            resample: false,
+            next_fade: FADE,
             file_since: None,
             file_colored: false,
             awaiting: None,
@@ -283,7 +292,7 @@ impl Default for Accent {
 
 impl Accent {
     /// Call once a frame. Returns whether to grab this frame for a sample.
-    pub fn want_sample(&mut self, now: f64, state: Showing, pos: f64) -> bool {
+    pub fn want_sample(&mut self, now: f64, state: Showing) -> bool {
         match state {
             // Between files the last colour stays, so a playlist doesn't
             // flash blue at every change.
@@ -291,6 +300,7 @@ impl Accent {
             // The empty window, or a file with no picture: blue.
             Showing::Nothing => {
                 self.file_since = None;
+                self.next_fade = FADE;
                 self.go_to(now, DEFAULT_HUE);
                 return false;
             }
@@ -298,7 +308,8 @@ impl Accent {
         }
         let since = *self.file_since.get_or_insert_with(|| {
             self.file_colored = false;
-            self.last_pos = f64::NAN;
+            self.sampled = false;
+            self.resample = false;
             now
         });
         // One frame at a time; one asked for that never came (no render that
@@ -307,15 +318,20 @@ impl Accent {
         if self.pending.is_some() || awaiting || now - since < 0.4 {
             return false;
         }
-        let due = self.last_pos.is_nan()
-            || (now - self.last_sample >= EVERY && (pos - self.last_pos).abs() > 0.5)
-            || (now - self.last_sample >= 0.5 && (pos - self.last_pos).abs() > EVERY * 2.0);
+        let due = !self.sampled || self.resample;
         if due {
-            self.last_sample = now;
-            self.last_pos = pos;
+            self.next_fade = if self.sampled { QUICK_FADE } else { FADE };
+            self.sampled = true;
+            self.resample = false;
             self.awaiting = Some(now);
         }
         due
+    }
+
+    /// The controls are coming back after hiding: they take the colour of
+    /// the frame they come back over, and keep it while they stay.
+    pub fn controls_shown(&mut self) {
+        self.resample = true;
     }
 
     /// A new file is loading: its first frames get sampled afresh, and a
@@ -373,10 +389,11 @@ impl Accent {
         self.to = Palette::from_hue(hue);
         self.hue = hue;
         self.started = now;
+        self.fade = self.next_fade;
     }
 
     fn palette_at(&self, now: f64) -> (Palette, f32) {
-        let t = ((now - self.started) / FADE).clamp(0.0, 1.0) as f32;
+        let t = ((now - self.started) / self.fade).clamp(0.0, 1.0) as f32;
         let eased = t * t * (3.0 - 2.0 * t);
         (self.from.lerp(&self.to, eased), t)
     }
@@ -428,6 +445,27 @@ mod tests {
     }
 
     #[test]
+    fn samples_once_then_only_when_the_controls_come_back() {
+        let mut a = Accent::default();
+        assert!(!a.want_sample(0.0, Showing::Video), "too soon after the file starts");
+        assert!(a.want_sample(0.5, Showing::Video), "the file's first frame");
+        a.awaiting = None;
+        // Plays on with the colour held: no more samples.
+        for t in 1..600 {
+            assert!(!a.want_sample(t as f64, Showing::Video));
+        }
+        a.controls_shown();
+        assert!(a.want_sample(600.0, Showing::Video));
+        assert_eq!(a.next_fade, QUICK_FADE);
+        a.awaiting = None;
+        assert!(!a.want_sample(601.0, Showing::Video));
+        // A new file starts over with a full fade.
+        a.new_file();
+        assert!(a.want_sample(602.0, Showing::Video) || a.want_sample(602.5, Showing::Video));
+        assert_eq!(a.next_fade, FADE);
+    }
+
+    #[test]
     fn a_dead_worker_ends_the_sample() {
         let mut a = Accent::default();
         let (tx, rx) = mpsc::channel::<Option<f64>>();
@@ -437,7 +475,7 @@ mod tests {
         assert!(!changing);
         assert!(a.pending.is_none());
         // And sampling goes on.
-        assert!(a.want_sample(10.0, Showing::Video, 0.0) || a.want_sample(10.5, Showing::Video, 0.0));
+        assert!(a.want_sample(10.0, Showing::Video) || a.want_sample(10.5, Showing::Video));
     }
 
     #[test]
@@ -445,7 +483,7 @@ mod tests {
         let mut a = Accent::default();
         a.go_to(0.0, 140.0);
         a.new_file();
-        assert!(!a.want_sample(5.0, Showing::Loading, 0.0));
+        assert!(!a.want_sample(5.0, Showing::Loading));
         assert_eq!(a.hue, 140.0);
         // A result for the last file, arriving late, is dropped, and so is a
         // frame it grabbed.
@@ -453,7 +491,7 @@ mod tests {
         a.analyse(Sample { rgba: vec![0; 4], pq: false });
         assert!(a.pending.is_none());
         // Closing the file goes back to blue.
-        a.want_sample(6.0, Showing::Nothing, 0.0);
+        a.want_sample(6.0, Showing::Nothing);
         assert_eq!(a.hue, DEFAULT_HUE);
     }
 }

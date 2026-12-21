@@ -136,6 +136,8 @@ pub struct OpenPreviewApp {
     /// The colour taken from the picture.
     accent: Accent,
     was_loading: bool,
+    /// The controls were shown last frame.
+    chrome_shown: bool,
     /// When the current file finished loading.
     loaded_at: f64,
     /// Always on top. The window is already the picture-in-picture; pinning
@@ -197,6 +199,7 @@ impl OpenPreviewApp {
             flash: None,
             accent: Accent::default(),
             was_loading: false,
+            chrome_shown: true,
             loaded_at: f64::NEG_INFINITY,
             pinned: false,
             show_help: false,
@@ -659,7 +662,7 @@ impl OpenPreviewApp {
                 v.sample_request = false;
                 v.sample = None;
             }
-            if self.accent.want_sample(now, showing, self.player.time_pos) {
+            if self.accent.want_sample(now, showing) {
                 v.sample_request = true;
                 ctx.request_repaint();
             }
@@ -770,7 +773,7 @@ impl OpenPreviewApp {
         let bar = Rect::from_min_size(screen.min, vec2(width, TOP_BAR_H));
         self.top_rect = bar;
         if self.player.has_media() {
-            widgets::vertical_gradient(&p, Rect::from_min_size(screen.min, vec2(width, 120.0)), 0.78, 0.0);
+            widgets::vertical_gradient(&p, Rect::from_min_size(screen.min, vec2(width, 132.0)), 0.85, 0.0);
         }
 
         // Window controls, right to left: close, maximise, minimise, then
@@ -821,9 +824,6 @@ impl OpenPreviewApp {
             let galley = p.layout_job(job);
             let cy = pin.center().y;
             let title_right = left + galley.size().x;
-            if has_media {
-                p.galley(pos2(left, cy - galley.size().y / 2.0 + 1.0), galley.clone(), c.scrim.gamma_multiply(0.5));
-            }
             p.galley(pos2(left, cy - galley.size().y / 2.0), galley, color);
             if let (true, Some(g)) = (show_meta, meta_galley) {
                 let chip = Rect::from_min_size(pos2(title_right + 10.0, cy - 11.0), vec2(g.size().x + 16.0, 22.0));
@@ -972,15 +972,12 @@ impl OpenPreviewApp {
         } else {
             format_time(pos)
         };
-        let shadow = c.scrim.gamma_multiply(0.45);
         let start = pos2(x + 10.0, row_y);
-        p.text(start + vec2(0.0, 1.0), Align2::LEFT_CENTER, &cur, bold.clone(), shadow);
         let r1 = p.text(start, Align2::LEFT_CENTER, &cur, bold, c.on_surface);
         let mut time_rect = r1;
         if show(Slot::Duration) {
             let dur = format!(" / {}", format_time(self.player.duration));
             let at = pos2(r1.right(), row_y);
-            p.text(at + vec2(0.0, 1.0), Align2::LEFT_CENTER, &dur, regular.clone(), shadow);
             let r2 = p.text(at, Align2::LEFT_CENTER, dur, regular, c.on_surface_variant);
             time_rect = time_rect.union(r2);
         }
@@ -1479,6 +1476,12 @@ impl eframe::App for OpenPreviewApp {
             || self.menu.is_some()
             || self.scrubbing.is_some()
             || (hover.is_some() && (idle < HIDE_AFTER || over_controls || self.player.paused));
+        // Back after hiding: in the colour of the frame they come back over.
+        if show && !self.chrome_shown && has_media {
+            self.accent.controls_shown();
+            ctx.request_repaint();
+        }
+        self.chrome_shown = show;
         let alpha = ctx.animate_bool_with_time(Id::unique("chrome"), show, if show { 0.15 } else { 0.4 });
         // Subtitles ease up clear of the timeline while it's shown.
         let sub_lift = ctx.animate_bool_with_time_and_easing(

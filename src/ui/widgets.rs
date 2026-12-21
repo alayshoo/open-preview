@@ -61,10 +61,9 @@ pub fn radial_glow(p: &Painter, center: Pos2, radius: Vec2, color: Color32) {
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// An icon with a faint shadow under it, so it reads over a bright frame.
+/// An icon over the video; the scrim gradient behind the bars gives it the
+/// contrast (an offset shadow reads as a double image over bright frames).
 fn glyph(p: &Painter, icon: Icon, cut: SymbolCut, rect: Rect, color: Color32) {
-    let shadow = pal().scrim.gamma_multiply(0.45 * color.a() as f32 / 255.0);
-    icons::paint_cut(p, icon, cut, rect.translate(vec2(0.0, 1.0)), shadow);
     icons::paint_cut(p, icon, cut, rect, color);
 }
 
@@ -364,7 +363,6 @@ pub fn text_button(ui: &mut Ui, rect: Rect, text: &str, id: Id, open: bool) -> R
     }
     let color = if open { c.primary } else { c.on_surface };
     let font = FontId::new(14.5, theme::semibold());
-    p.text(rect.center() + vec2(0.0, 1.0), Align2::CENTER_CENTER, text, font.clone(), c.scrim.gamma_multiply(0.45));
     p.text(rect.center(), Align2::CENTER_CENTER, text, font, color);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
