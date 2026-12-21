@@ -131,8 +131,6 @@ pub struct OpenPreviewApp {
     toast: Option<(String, f64)>,
     /// When the volume last changed: its readout shows a while.
     volume_osd: Option<f64>,
-    /// When play/pause was last toggled, and to what.
-    flash: Option<(Icon, f64)>,
     /// The colour taken from the picture.
     accent: Accent,
     was_loading: bool,
@@ -196,7 +194,6 @@ impl OpenPreviewApp {
             last_scrub_sent: 0.0,
             toast: None,
             volume_osd: None,
-            flash: None,
             accent: Accent::default(),
             was_loading: false,
             chrome_shown: true,
@@ -294,13 +291,11 @@ impl OpenPreviewApp {
         }
     }
 
-    fn toggle_pause(&mut self, ctx: &egui::Context) {
+    fn toggle_pause(&mut self) {
         if !self.player.has_media() {
             return;
         }
-        let icon = if self.player.paused || self.player.eof { Icon::Play } else { Icon::Pause };
         self.player.toggle_pause();
-        self.flash = Some((icon, ctx.input(|i| i.time)));
     }
 
     fn change_volume(&mut self, ctx: &egui::Context, delta: f64) {
@@ -414,7 +409,7 @@ impl OpenPreviewApp {
             return;
         }
         match key {
-            Key::Space | Key::K => self.toggle_pause(ctx),
+            Key::Space | Key::K => self.toggle_pause(),
             Key::ArrowLeft => p.seek_relative(if m.shift { -1.0 } else { -5.0 }),
             Key::ArrowRight => p.seek_relative(if m.shift { 1.0 } else { 5.0 }),
             Key::J => p.seek_relative(-10.0),
@@ -951,7 +946,7 @@ impl OpenPreviewApp {
         };
         let round = ctx.animate_bool_with_time(Id::unique("play-round"), self.player.paused || self.player.eof, 0.25);
         if widgets::play_button(ui, next(play_w), play_icon, Id::unique("play"), round).clicked() {
-            self.toggle_pause(ctx);
+            self.toggle_pause();
         }
         if show(Slot::Playlist) && widgets::icon_button(ui, next(btn), Icon::Next, Id::unique("next"), "Next (PgDn)").clicked() {
             self.player.mpv.cmd(&["playlist-next"]);
@@ -1225,36 +1220,6 @@ impl OpenPreviewApp {
         }
     }
 
-    /// While paused, a large play shape over the picture: it pops in as the
-    /// video stops and swells away as it starts again. Shown with the
-    /// controls, and for a moment after a pause from the keyboard.
-    fn paint_paused(&self, ui: &Ui, screen: Rect, now: f64, chrome: f32) {
-        let ctx = ui.ctx();
-        let paused = self.player.paused || self.player.eof;
-        let t = ctx.animate_bool_with_time(Id::unique("paused-shape"), paused && self.player.has_media(), 0.22);
-        if t <= 0.001 || self.player.loading || self.player.buffering {
-            return;
-        }
-        let recent = self.flash.map_or(0.0, |(_, t0)| (1.0 - ((now - t0) as f32 - 0.8).max(0.0) / 0.4).clamp(0.0, 1.0));
-        let alpha = t * chrome.max(recent);
-        if alpha <= 0.001 {
-            return;
-        }
-        if recent > 0.0 {
-            ctx.request_repaint();
-        }
-        let c = theme::pal();
-        let scale = if paused { 0.8 + 0.2 * t } else { 1.0 + 0.35 * (1.0 - t) };
-        let base = if screen.height() < 300.0 { 36.0 } else { 58.0 };
-        let r = base * scale;
-        let center = screen.center();
-        let p = ui.painter();
-        widgets::polar_shape(p, center, c.primary_container.gamma_multiply(alpha * 0.94), widgets::scallop(r, 9.0, 0.07, 0.0));
-        let icon = if self.player.eof { Icon::Replay } else { Icon::Play };
-        let nudge = if icon == Icon::Play { r * 0.05 } else { 0.0 };
-        icons::paint(p, icon, Rect::from_center_size(center + vec2(nudge, 0.0), Vec2::splat(r * 0.95)), c.on_primary_container.gamma_multiply(alpha));
-    }
-
     fn paint_osd(&mut self, ui: &Ui, screen: Rect, now: f64) {
         let p = ui.painter();
         const LIFE: f64 = 1.4;
@@ -1455,11 +1420,10 @@ impl eframe::App for OpenPreviewApp {
             Self::toggle_maximized(&ctx);
             if has_media && !on_bar && !self.show_help {
                 self.player.toggle_pause();
-                self.flash = None;
             }
         } else if bg.clicked() && !self.press_on_edge && !self.show_help && !on_bar {
             if has_media {
-                self.toggle_pause(&ctx);
+                self.toggle_pause();
             } else {
                 self.open_dialog();
             }
@@ -1514,9 +1478,6 @@ impl eframe::App for OpenPreviewApp {
             ctx.set_cursor_icon(CursorIcon::None);
         }
 
-        if has_media {
-            self.paint_paused(root, screen, now, alpha);
-        }
         if alpha > 0.01 {
             let mut chrome = root.new_child(UiBuilder::new().max_rect(screen).id_salt("chrome"));
             chrome.multiply_opacity(alpha);

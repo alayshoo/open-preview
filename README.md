@@ -13,8 +13,9 @@ That lets the controls sit on the picture instead of in a separate toolbar.
 
 - **Material 3 Expressive.** Figtree for text and Material Symbols for icons;
   a wavy seek bar, cut into chapters, that flattens when paused; media buttons
-  with no containers around a filled play shape; scalloped shapes for the empty
-  window and the paused video; grouped menus with segmented choices. The title
+  with no containers around a filled play shape; a scalloped shape for the
+  empty window; grouped menus with segmented choices. Pausing puts nothing
+  over the picture. The title
   bar puts the title on the left and the window buttons on the right, 8 px
   from the top and side edges, over a dark-to-clear gradient.
 - **Colour from the picture.** When a file starts, one frame is shrunk on the

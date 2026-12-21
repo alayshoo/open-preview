@@ -3,9 +3,8 @@
 Same artwork as src/icon.rs (the runtime window icon), drawn on a 64-unit grid
 and rasterized per size so small icons stay crisp. Requires Pillow.
 
-The app's shape and colour: Material 3 Expressive's nine-lobed "cookie" (the
-paused-video shape) in the default deep blue, lit from the top left, with a
-rounded play glyph.
+The app's shape and colour: Material 3 Expressive's nine-lobed "cookie" in
+the default deep blue, lit from the top left, with a rounded play glyph.
 """
 
 import math
