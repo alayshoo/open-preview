@@ -252,6 +252,8 @@ pub enum Showing {
     Loading,
     /// Video frames.
     Video,
+    /// Video, paused: the same frame for as long as it stays.
+    Paused,
 }
 
 /// When to sample, and the palette fading between what the samples say.
@@ -314,27 +316,33 @@ impl Accent {
                 self.go_to(now, DEFAULT_HUE);
                 return false;
             }
-            Showing::Video => {}
+            Showing::Video | Showing::Paused => {}
         }
+        let paused = state == Showing::Paused;
         let since = *self.file_since.get_or_insert_with(|| {
             self.file_colored = false;
             self.tries = 0;
             self.resample = false;
             now
         });
-        // One frame at a time; one asked for that never came (no render that
-        // frame) is given up on after a while.
-        let awaiting = self.awaiting.is_some_and(|t| now - t < 2.0);
-        if self.pending.is_some() || awaiting || now - since < 0.4 {
+        // One frame at a time. One asked for that never came (no render that
+        // frame, no sampler) is given up on after a while, as a frame with no
+        // colour.
+        if self.awaiting.is_some_and(|t| now - t >= 2.0) {
+            self.awaiting = None;
+            self.no_colour(now);
+        }
+        if self.pending.is_some() || self.awaiting.is_some() || now - since < 0.4 {
             return false;
         }
-        // Until the file has shown a colour, its opening frames; one of those
-        // also answers controls that came back meanwhile.
+        // Until the file has shown a colour, its opening frames: every couple
+        // of seconds while it plays (a paused frame won't change), and at once
+        // for controls that come back meanwhile.
         let opening = !self.file_colored && self.tries < TRIES;
-        if opening && (self.tries == 0 || now - self.last_try >= RETRY) {
+        if opening && (self.tries == 0 || self.resample || (!paused && now - self.last_try >= RETRY)) {
             self.tries += 1;
             self.last_try = now;
-            self.next_fade = FADE;
+            self.next_fade = if self.resample { QUICK_FADE } else { FADE };
             self.resample = false;
             self.awaiting = Some(now);
             return true;
@@ -350,8 +358,11 @@ impl Accent {
 
     /// The controls are coming back after hiding: they take the colour of
     /// the frame they come back over, and keep it while they stay.
+    /// A frame already on its way is the one they come back over.
     pub fn controls_shown(&mut self) {
-        self.resample = true;
+        if self.awaiting.is_none() && self.pending.is_none() {
+            self.resample = true;
+        }
     }
 
     /// A new file is loading: its first frames get sampled afresh, and a
@@ -391,16 +402,20 @@ impl Accent {
                     self.file_colored = true;
                     self.go_to(now, hue);
                 }
-                // A file that never showed a colour: blue, once it's done trying.
-                None if !self.file_colored && self.tries >= TRIES => {
-                    self.next_fade = FADE;
-                    self.go_to(now, DEFAULT_HUE);
-                }
-                None => {}
+                None => self.no_colour(now),
             }
         }
         let (palette, t) = self.palette_at(now);
         (palette, t < 1.0 || self.pending.is_some())
+    }
+
+    /// A sample with no colour: a file that never showed one goes blue, once
+    /// it's done trying.
+    fn no_colour(&mut self, now: f64) {
+        if !self.file_colored && self.tries >= TRIES {
+            self.next_fade = FADE;
+            self.go_to(now, DEFAULT_HUE);
+        }
     }
 
     fn go_to(&mut self, now: f64, hue: f64) {
@@ -537,6 +552,51 @@ mod tests {
         assert!(a.want_sample(0.5, Showing::Video));
         answer(&mut a, 0.6, Some(140.0));
         assert!(!a.want_sample(0.7, Showing::Video), "no second sample straight after");
+    }
+
+    #[test]
+    fn controls_back_mid_sample_take_its_colour() {
+        let mut a = Accent::default();
+        assert!(a.want_sample(0.0, Showing::Video) || a.want_sample(0.5, Showing::Video));
+        a.controls_shown(); // while the frame is read back
+        answer(&mut a, 0.6, Some(140.0));
+        assert!(!a.want_sample(0.7, Showing::Video), "no second sample straight after");
+    }
+
+    #[test]
+    fn controls_back_on_a_black_opening_try_at_once() {
+        let mut a = Accent::default();
+        a.want_sample(0.0, Showing::Video);
+        assert!(a.want_sample(0.5, Showing::Video));
+        answer(&mut a, 0.6, None);
+        a.controls_shown();
+        assert!(a.want_sample(1.0, Showing::Video), "not at the next 2 s retry");
+        assert_eq!(a.next_fade, QUICK_FADE);
+    }
+
+    #[test]
+    fn a_paused_black_frame_keeps_its_tries() {
+        let mut a = Accent::default();
+        a.want_sample(0.0, Showing::Paused);
+        assert!(a.want_sample(0.5, Showing::Paused));
+        answer(&mut a, 0.6, None);
+        for t in 1..100 {
+            assert!(!a.want_sample(t as f64, Showing::Paused));
+        }
+        assert!(a.want_sample(100.0, Showing::Video), "tries again once it plays");
+    }
+
+    #[test]
+    fn a_frame_that_never_comes_counts_as_no_colour() {
+        let mut a = Accent::default();
+        a.go_to(0.0, 140.0);
+        a.want_sample(0.0, Showing::Video);
+        let mut t = 0.0;
+        while t < 200.0 {
+            t += 0.5;
+            a.want_sample(t, Showing::Video); // never answered: no sampler
+        }
+        assert_eq!(a.hue, DEFAULT_HUE);
     }
 
     #[test]

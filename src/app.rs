@@ -646,7 +646,7 @@ impl OpenPreviewApp {
         } else if loading {
             Showing::Loading
         } else if self.player.has_video() {
-            Showing::Video
+            if self.player.paused || self.player.eof { Showing::Paused } else { Showing::Video }
         } else if now - self.loaded_at < 1.5 {
             Showing::Loading
         } else {
