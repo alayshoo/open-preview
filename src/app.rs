@@ -131,11 +131,13 @@ pub struct OpenPreviewApp {
     toast: Option<(String, f64)>,
     /// When the volume last changed: its readout shows a while.
     volume_osd: Option<f64>,
-    /// When play/pause was last toggled, and to what.
-    flash: Option<(Icon, f64)>,
     /// The colour taken from the picture.
     accent: Accent,
     was_loading: bool,
+    /// The controls were shown last frame.
+    chrome_shown: bool,
+    /// What the window showed at this frame's `update_colour`.
+    showing: Showing,
     /// When the current file finished loading.
     loaded_at: f64,
     /// Always on top. The window is already the picture-in-picture; pinning
@@ -194,9 +196,10 @@ impl OpenPreviewApp {
             last_scrub_sent: 0.0,
             toast: None,
             volume_osd: None,
-            flash: None,
             accent: Accent::default(),
             was_loading: false,
+            chrome_shown: true,
+            showing: Showing::Nothing,
             loaded_at: f64::NEG_INFINITY,
             pinned: false,
             show_help: false,
@@ -291,13 +294,11 @@ impl OpenPreviewApp {
         }
     }
 
-    fn toggle_pause(&mut self, ctx: &egui::Context) {
+    fn toggle_pause(&mut self) {
         if !self.player.has_media() {
             return;
         }
-        let icon = if self.player.paused || self.player.eof { Icon::Play } else { Icon::Pause };
         self.player.toggle_pause();
-        self.flash = Some((icon, ctx.input(|i| i.time)));
     }
 
     fn change_volume(&mut self, ctx: &egui::Context, delta: f64) {
@@ -411,7 +412,7 @@ impl OpenPreviewApp {
             return;
         }
         match key {
-            Key::Space | Key::K => self.toggle_pause(ctx),
+            Key::Space | Key::K => self.toggle_pause(),
             Key::ArrowLeft => p.seek_relative(if m.shift { -1.0 } else { -5.0 }),
             Key::ArrowRight => p.seek_relative(if m.shift { 1.0 } else { 5.0 }),
             Key::J => p.seek_relative(-10.0),
@@ -645,12 +646,13 @@ impl OpenPreviewApp {
         } else if loading {
             Showing::Loading
         } else if self.player.has_video() {
-            Showing::Video
+            if self.player.paused || self.player.eof { Showing::Paused } else { Showing::Video }
         } else if now - self.loaded_at < 1.5 {
             Showing::Loading
         } else {
             Showing::Nothing
         };
+        self.showing = showing;
         let sample = {
             let mut v = self.video.lock().unwrap();
             if new_file {
@@ -659,7 +661,7 @@ impl OpenPreviewApp {
                 v.sample_request = false;
                 v.sample = None;
             }
-            if self.accent.want_sample(now, showing, self.player.time_pos) {
+            if self.accent.want_sample(now, showing) {
                 v.sample_request = true;
                 ctx.request_repaint();
             }
@@ -770,7 +772,7 @@ impl OpenPreviewApp {
         let bar = Rect::from_min_size(screen.min, vec2(width, TOP_BAR_H));
         self.top_rect = bar;
         if self.player.has_media() {
-            widgets::vertical_gradient(&p, Rect::from_min_size(screen.min, vec2(width, 120.0)), 0.78, 0.0);
+            widgets::vertical_gradient(&p, Rect::from_min_size(screen.min, vec2(width, 132.0)), 0.85, 0.0);
         }
 
         // Window controls, right to left: close, maximise, minimise, then
@@ -821,9 +823,6 @@ impl OpenPreviewApp {
             let galley = p.layout_job(job);
             let cy = pin.center().y;
             let title_right = left + galley.size().x;
-            if has_media {
-                p.galley(pos2(left, cy - galley.size().y / 2.0 + 1.0), galley.clone(), c.scrim.gamma_multiply(0.5));
-            }
             p.galley(pos2(left, cy - galley.size().y / 2.0), galley, color);
             if let (true, Some(g)) = (show_meta, meta_galley) {
                 let chip = Rect::from_min_size(pos2(title_right + 10.0, cy - 11.0), vec2(g.size().x + 16.0, 22.0));
@@ -951,7 +950,7 @@ impl OpenPreviewApp {
         };
         let round = ctx.animate_bool_with_time(Id::unique("play-round"), self.player.paused || self.player.eof, 0.25);
         if widgets::play_button(ui, next(play_w), play_icon, Id::unique("play"), round).clicked() {
-            self.toggle_pause(ctx);
+            self.toggle_pause();
         }
         if show(Slot::Playlist) && widgets::icon_button(ui, next(btn), Icon::Next, Id::unique("next"), "Next (PgDn)").clicked() {
             self.player.mpv.cmd(&["playlist-next"]);
@@ -972,15 +971,12 @@ impl OpenPreviewApp {
         } else {
             format_time(pos)
         };
-        let shadow = c.scrim.gamma_multiply(0.45);
         let start = pos2(x + 10.0, row_y);
-        p.text(start + vec2(0.0, 1.0), Align2::LEFT_CENTER, &cur, bold.clone(), shadow);
         let r1 = p.text(start, Align2::LEFT_CENTER, &cur, bold, c.on_surface);
         let mut time_rect = r1;
         if show(Slot::Duration) {
             let dur = format!(" / {}", format_time(self.player.duration));
             let at = pos2(r1.right(), row_y);
-            p.text(at + vec2(0.0, 1.0), Align2::LEFT_CENTER, &dur, regular.clone(), shadow);
             let r2 = p.text(at, Align2::LEFT_CENTER, dur, regular, c.on_surface_variant);
             time_rect = time_rect.union(r2);
         }
@@ -1228,36 +1224,6 @@ impl OpenPreviewApp {
         }
     }
 
-    /// While paused, a large play shape over the picture: it pops in as the
-    /// video stops and swells away as it starts again. Shown with the
-    /// controls, and for a moment after a pause from the keyboard.
-    fn paint_paused(&self, ui: &Ui, screen: Rect, now: f64, chrome: f32) {
-        let ctx = ui.ctx();
-        let paused = self.player.paused || self.player.eof;
-        let t = ctx.animate_bool_with_time(Id::unique("paused-shape"), paused && self.player.has_media(), 0.22);
-        if t <= 0.001 || self.player.loading || self.player.buffering {
-            return;
-        }
-        let recent = self.flash.map_or(0.0, |(_, t0)| (1.0 - ((now - t0) as f32 - 0.8).max(0.0) / 0.4).clamp(0.0, 1.0));
-        let alpha = t * chrome.max(recent);
-        if alpha <= 0.001 {
-            return;
-        }
-        if recent > 0.0 {
-            ctx.request_repaint();
-        }
-        let c = theme::pal();
-        let scale = if paused { 0.8 + 0.2 * t } else { 1.0 + 0.35 * (1.0 - t) };
-        let base = if screen.height() < 300.0 { 36.0 } else { 58.0 };
-        let r = base * scale;
-        let center = screen.center();
-        let p = ui.painter();
-        widgets::polar_shape(p, center, c.primary_container.gamma_multiply(alpha * 0.94), widgets::scallop(r, 9.0, 0.07, 0.0));
-        let icon = if self.player.eof { Icon::Replay } else { Icon::Play };
-        let nudge = if icon == Icon::Play { r * 0.05 } else { 0.0 };
-        icons::paint(p, icon, Rect::from_center_size(center + vec2(nudge, 0.0), Vec2::splat(r * 0.95)), c.on_primary_container.gamma_multiply(alpha));
-    }
-
     fn paint_osd(&mut self, ui: &Ui, screen: Rect, now: f64) {
         let p = ui.painter();
         const LIFE: f64 = 1.4;
@@ -1458,11 +1424,10 @@ impl eframe::App for OpenPreviewApp {
             Self::toggle_maximized(&ctx);
             if has_media && !on_bar && !self.show_help {
                 self.player.toggle_pause();
-                self.flash = None;
             }
         } else if bg.clicked() && !self.press_on_edge && !self.show_help && !on_bar {
             if has_media {
-                self.toggle_pause(&ctx);
+                self.toggle_pause();
             } else {
                 self.open_dialog();
             }
@@ -1479,6 +1444,17 @@ impl eframe::App for OpenPreviewApp {
             || self.menu.is_some()
             || self.scrubbing.is_some()
             || (hover.is_some() && (idle < HIDE_AFTER || over_controls || self.player.paused));
+        // Back after hiding: in the colour of the frame they come back over.
+        // Asked for now rather than at the next frame's `update_colour`: this
+        // frame's video render grabs it, a frame sooner.
+        if show && !self.chrome_shown && has_media {
+            self.accent.controls_shown();
+            if self.accent.want_sample(now, self.showing) {
+                self.video.lock().unwrap().sample_request = true;
+            }
+            ctx.request_repaint();
+        }
+        self.chrome_shown = show;
         let alpha = ctx.animate_bool_with_time(Id::unique("chrome"), show, if show { 0.15 } else { 0.4 });
         // Subtitles ease up clear of the timeline while it's shown.
         let sub_lift = ctx.animate_bool_with_time_and_easing(
@@ -1511,9 +1487,6 @@ impl eframe::App for OpenPreviewApp {
             ctx.set_cursor_icon(CursorIcon::None);
         }
 
-        if has_media {
-            self.paint_paused(root, screen, now, alpha);
-        }
         if alpha > 0.01 {
             let mut chrome = root.new_child(UiBuilder::new().max_rect(screen).id_salt("chrome"));
             chrome.multiply_opacity(alpha);

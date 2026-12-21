@@ -2,6 +2,9 @@
 
 Same artwork as src/icon.rs (the runtime window icon), drawn on a 64-unit grid
 and rasterized per size so small icons stay crisp. Requires Pillow.
+
+The app's shape and colour: Material 3 Expressive's nine-lobed "cookie" in
+the default deep blue, lit from the top left, with a rounded play glyph.
 """
 
 import math
@@ -9,15 +12,62 @@ import pathlib
 
 from PIL import Image
 
-# Neutral: graphite tile, lit from the top left, with a pale (#e6e6e6) glyph.
-A = (58, 58, 58)
-B = (20, 20, 20)
+# Tones of the default palette (hue 258, chroma 48): 50 at the lit corner,
+# 35 at the far one, and the glyph at 95.
+A = (60, 121, 192)
+B = (0, 83, 151)
+GLYPH = (235, 241, 255)
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
+LOBES = 9
+RADIUS = 31.0  # to the lobes' tips
+DEPTH = 0.075
+# Play triangle, nudged right of centre so it looks centred, and its corner
+# rounding.
+TRIANGLE = [(24.5, 19.0), (45.5, 32.0), (24.5, 45.0)]
+ROUND = 3.0
 
-def edge(px, py, ax, ay, bx, by):
+
+def cookie(fx, fy):
+    """Signed distance (roughly) outside the scalloped shape."""
+    dx, dy = fx - 32.0, fy - 32.0
+    a = math.atan2(dy, dx) + math.pi / 2  # a lobe straight up
+    r = RADIUS * (1 - DEPTH + DEPTH * math.cos(LOBES * a))
+    return math.hypot(dx, dy) - r
+
+
+def segment(px, py, a, b):
+    (ax, ay), (bx, by) = a, b
     dx, dy = bx - ax, by - ay
-    return -((px - ax) * dy - (py - ay) * dx) / math.hypot(dx, dy)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - ax - t * dx, py - ay - t * dy)
+
+
+def inside(px, py, poly):
+    # Clockwise on screen: inside is right of every edge.
+    for (ax, ay), (bx, by) in zip(poly, poly[1:] + poly[:1]):
+        if (bx - ax) * (py - ay) - (by - ay) * (px - ax) < 0:
+            return False
+    return True
+
+
+def shrink(poly, r):
+    """The triangle pulled in by r, so growing it back by r rounds its corners:
+    scaled about its incentre, every edge moves in by exactly r."""
+    (ax, ay), (bx, by), (cx, cy) = poly
+    a, b, c = math.dist(poly[1], poly[2]), math.dist(poly[2], poly[0]), math.dist(poly[0], poly[1])
+    ix, iy = (a * ax + b * bx + c * cx) / (a + b + c), (a * ay + b * by + c * cy) / (a + b + c)
+    area = abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) / 2
+    k = 1 - r / (2 * area / (a + b + c))  # inradius
+    return [(ix + (x - ix) * k, iy + (y - iy) * k) for x, y in poly]
+
+
+CORE = shrink(TRIANGLE, ROUND)
+
+
+def glyph(fx, fy):
+    d = min(segment(fx, fy, a, b) for a, b in zip(CORE, CORE[1:] + CORE[:1]))
+    return (-d if inside(fx, fy, CORE) else d) - ROUND
 
 
 def render(n):
@@ -27,23 +77,14 @@ def render(n):
     for y in range(n):
         for x in range(n):
             fx, fy = (x + 0.5) / s, (y + 0.5) / s
-            half, radius = 30.0, 15.0
-            qx = abs(fx - 32) - (half - radius)
-            qy = abs(fy - 32) - (half - radius)
-            outside = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - radius
-            cover = min(max(0.5 - outside * s, 0.0), 1.0)
+            cover = min(max(0.5 - cookie(fx, fy) * s, 0.0), 1.0)
             if cover <= 0:
                 continue
-            t = (fx + fy) / 128.0
+            t = min(max((fx + fy - 12) / 104.0, 0.0), 1.0)
             c = [a + (b - a) * t for a, b in zip(A, B)]
-            tri = min(
-                edge(fx, fy, 24, 18, 46, 32),
-                edge(fx, fy, 46, 32, 24, 46),
-                edge(fx, fy, 24, 46, 24, 18),
-            )
-            white = min(max(tri * s + 0.5, 0.0), 1.0)
-            rgb = [int(ci + (230 - ci) * white) for ci in c]
-            px[x, y] = (*rgb, int(cover * 255))
+            g = min(max(0.5 - glyph(fx, fy) * s, 0.0), 1.0)
+            rgb = [round(ci + (gi - ci) * g) for ci, gi in zip(c, GLYPH)]
+            px[x, y] = (*rgb, round(cover * 255))
     return img
 
 
