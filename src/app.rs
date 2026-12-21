@@ -1354,6 +1354,21 @@ impl OpenPreviewApp {
 }
 
 impl eframe::App for OpenPreviewApp {
+    /// Runs before every `ui`, and on its own when eframe skips `ui` for a
+    /// hidden window. mpv's wakeups still arrive then, so playback ending or
+    /// pausing in the background is seen. A minimized window holds only the
+    /// system awake: nobody is watching the screen.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.player.process_events();
+        let playing = self.player.has_media() && !self.player.paused && !self.player.eof;
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        platform::keep_awake(match (playing, self.player.has_video() && !minimized) {
+            (false, _) => platform::Awake::No,
+            (true, false) => platform::Awake::System,
+            (true, true) => platform::Awake::Display,
+        });
+    }
+
     fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let screen = root.max_rect();
@@ -1363,7 +1378,6 @@ impl eframe::App for OpenPreviewApp {
             let files = std::mem::take(&mut self.pending_files);
             self.player.open_paths(&files);
         }
-        self.player.process_events();
         if std::mem::take(&mut self.player.video_resized) {
             self.fit_pending = true;
         }
