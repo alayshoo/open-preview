@@ -1,6 +1,7 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accent;
 mod app;
 mod formats;
 mod hdr;
@@ -92,7 +93,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| match mpv {
             Ok(mpv) => Ok(Box::new(app::OpenPreviewApp::new(cc, mpv, files))),
-            Err(message) => Ok(Box::new(app::FatalApp { message })),
+            Err(message) => {
+                ui::theme::install(&cc.egui_ctx);
+                Ok(Box::new(app::FatalApp { message }))
+            }
         }),
     )
 }
