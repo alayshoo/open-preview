@@ -52,14 +52,14 @@ def inside(px, py, poly):
 
 
 def shrink(poly, r):
-    """The triangle pulled in by r, so growing it back by r rounds its corners."""
-    cx = sum(x for x, _ in poly) / 3
-    cy = sum(y for _, y in poly) / 3
-    # Inradius-relative scale keeps the edges parallel.
-    area = abs((poly[1][0] - poly[0][0]) * (poly[2][1] - poly[0][1]) - (poly[2][0] - poly[0][0]) * (poly[1][1] - poly[0][1])) / 2
-    perimeter = sum(math.dist(a, b) for a, b in zip(poly, poly[1:] + poly[:1]))
-    k = 1 - r / (2 * area / perimeter)
-    return [(cx + (x - cx) * k, cy + (y - cy) * k) for x, y in poly]
+    """The triangle pulled in by r, so growing it back by r rounds its corners:
+    scaled about its incentre, every edge moves in by exactly r."""
+    (ax, ay), (bx, by), (cx, cy) = poly
+    a, b, c = math.dist(poly[1], poly[2]), math.dist(poly[2], poly[0]), math.dist(poly[0], poly[1])
+    ix, iy = (a * ax + b * bx + c * cx) / (a + b + c), (a * ay + b * by + c * cy) / (a + b + c)
+    area = abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) / 2
+    k = 1 - r / (2 * area / (a + b + c))  # inradius
+    return [(ix + (x - ix) * k, iy + (y - iy) * k) for x, y in poly]
 
 
 CORE = shrink(TRIANGLE, ROUND)

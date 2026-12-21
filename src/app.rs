@@ -136,6 +136,8 @@ pub struct OpenPreviewApp {
     was_loading: bool,
     /// The controls were shown last frame.
     chrome_shown: bool,
+    /// What the window showed at this frame's `update_colour`.
+    showing: Showing,
     /// When the current file finished loading.
     loaded_at: f64,
     /// Always on top. The window is already the picture-in-picture; pinning
@@ -197,6 +199,7 @@ impl OpenPreviewApp {
             accent: Accent::default(),
             was_loading: false,
             chrome_shown: true,
+            showing: Showing::Nothing,
             loaded_at: f64::NEG_INFINITY,
             pinned: false,
             show_help: false,
@@ -649,6 +652,7 @@ impl OpenPreviewApp {
         } else {
             Showing::Nothing
         };
+        self.showing = showing;
         let sample = {
             let mut v = self.video.lock().unwrap();
             if new_file {
@@ -1441,8 +1445,13 @@ impl eframe::App for OpenPreviewApp {
             || self.scrubbing.is_some()
             || (hover.is_some() && (idle < HIDE_AFTER || over_controls || self.player.paused));
         // Back after hiding: in the colour of the frame they come back over.
+        // Asked for now rather than at the next frame's `update_colour`: this
+        // frame's video render grabs it, a frame sooner.
         if show && !self.chrome_shown && has_media {
             self.accent.controls_shown();
+            if self.accent.want_sample(now, self.showing) {
+                self.video.lock().unwrap().sample_request = true;
+            }
             ctx.request_repaint();
         }
         self.chrome_shown = show;

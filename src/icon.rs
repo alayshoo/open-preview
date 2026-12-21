@@ -65,12 +65,15 @@ fn segment(px: f32, py: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)) -> f32 
     (px - ax - t * dx).hypot(py - ay - t * dy)
 }
 
-/// The triangle pulled in by `r` towards its centre, edges kept parallel.
+/// The triangle pulled in by `r`: scaled about its incentre, so every edge
+/// moves in by exactly `r`.
 fn shrink(p: [(f32, f32); 3], r: f32) -> [(f32, f32); 3] {
-    let (cx, cy) = ((p[0].0 + p[1].0 + p[2].0) / 3.0, (p[0].1 + p[1].1 + p[2].1) / 3.0);
-    let area = ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() / 2.0;
     let dist = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
-    let perimeter = dist(p[0], p[1]) + dist(p[1], p[2]) + dist(p[2], p[0]);
+    let (a, b, c) = (dist(p[1], p[2]), dist(p[2], p[0]), dist(p[0], p[1]));
+    let perimeter = a + b + c;
+    let ix = (a * p[0].0 + b * p[1].0 + c * p[2].0) / perimeter;
+    let iy = (a * p[0].1 + b * p[1].1 + c * p[2].1) / perimeter;
+    let area = ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() / 2.0;
     let k = 1.0 - r / (2.0 * area / perimeter);
-    p.map(|(x, y)| (cx + (x - cx) * k, cy + (y - cy) * k))
+    p.map(|(x, y)| (ix + (x - ix) * k, iy + (y - iy) * k))
 }
