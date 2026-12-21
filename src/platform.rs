@@ -132,12 +132,12 @@ mod win {
     /// mpv's `stop-screensaver` only works when mpv owns the window, so with
     /// the render API it's up to us: while video plays, keep the screen from
     /// dimming and turning off; while audio plays, keep the system from
-    /// sleeping but let the screen go. Called every frame; only a change
+    /// sleeping but let the screen go. Called every pass, hidden or not; only a change
     /// reaches Windows. The state belongs to the calling thread, which is
     /// always the UI thread, and lapses on its own when the process exits.
     pub fn keep_awake(awake: super::Awake) {
         static LAST: AtomicU8 = AtomicU8::new(super::Awake::No as u8);
-        if LAST.swap(awake as u8, Ordering::Relaxed) == awake as u8 {
+        if LAST.load(Ordering::Relaxed) == awake as u8 {
             return;
         }
         let flags = match awake {
@@ -145,7 +145,10 @@ mod win {
             super::Awake::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
             super::Awake::Display => ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
         };
-        unsafe { SetThreadExecutionState(flags) };
+        // Remembered only once Windows accepts it, so a failure is retried.
+        if unsafe { SetThreadExecutionState(flags) }.0 != 0 {
+            LAST.store(awake as u8, Ordering::Relaxed);
+        }
     }
 
     pub fn work_area() -> Option<egui::Rect> {
