@@ -1354,10 +1354,10 @@ impl OpenPreviewApp {
 }
 
 impl eframe::App for OpenPreviewApp {
-    /// Runs before every `ui`, and on its own while the window is minimized
-    /// or covered, when eframe skips `ui`. mpv's wakeups still arrive then, so
-    /// playback ending or pausing in the background is seen, and the screen
-    /// isn't held on for a video nobody can watch.
+    /// Runs before every `ui`, and on its own when eframe skips `ui` for a
+    /// hidden window. mpv's wakeups still arrive then, so playback ending or
+    /// pausing in the background is seen. A minimized window holds only the
+    /// system awake: nobody is watching the screen.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.process_events();
         let playing = self.player.has_media() && !self.player.paused && !self.player.eof;
